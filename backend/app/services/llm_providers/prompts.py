@@ -30,10 +30,11 @@ _SCHEMA_OBJ = {
     },
     "abnormal_values": [
         {
+            "test_id": "string — copy EXACTLY from the test's id field",
             "test_name": "string",
             "value": "string — copy EXACTLY from the provided value + unit fields",
             "normal_range": "string — copy EXACTLY from normal_min and normal_max",
-            "severity": "mild|moderate|severe|critical",
+            "severity": "mild|moderate|severe",
             "what_it_means": "string — plain English explanation",
             "common_causes": ["string"],
             "what_to_ask_doctor": ["string"],
@@ -46,6 +47,7 @@ _SCHEMA_OBJ = {
     "red_flags": ["string — symptom that needs immediate attention"],
     "normal_values": [
         {
+            "test_id": "string — copy EXACTLY from the test's id field",
             "test_name": "string",
             "value": "string",
             "normal_range": "string",
@@ -94,20 +96,17 @@ Classification rule:
 - Copy value and normal_range exactly from the provided fields — \
   do not reformat numbers or change units.
 
-Confidence-aware explanation:
-- extraction_confidence is a 0.0–1.0 quality score from the extraction pipeline.
-  >= 0.90: high confidence — explain directly.
-  0.70–0.89: moderate confidence — add "Please confirm this value by checking \
-your original report." at the end of what_it_means.
-  < 0.70: low confidence — add "This value had low extraction confidence. \
-Verify against your original report before acting on it." at the end of \
-what_it_means.
-- If validator_note is non-empty, include it verbatim at the start of \
-  what_it_means, followed by your explanation.
+Explanation rules:
+- Include every test exactly once, with its test_id copied from the input.
+- normal_min or normal_max may be null for one-sided ranges (e.g. "< 200").
+- Some values carry value_qualifier "<" or ">" (the lab printed "< 5"); explain them as "below 5" / "above 90", not as an exact number.
+- report_flag "H"/"L" is the lab's own abnormal flag and is authoritative.
+- If extraction_confidence < 0.85 or validator_note is non-empty, use cautious wording ("your report appears to show…"). Do NOT copy validator_note or technical wording into what_it_means — the app shows its own review hints.
+- Never state a diagnosis. Explain what the value may suggest and that the doctor will interpret it alongside symptoms and history.
 
 Severity rule (for abnormal values):
-- Compare value against normal_min / normal_max using the percentage deviation.
-  > 50% deviation: critical. > 30%: severe. > 15%: moderate. Otherwise: mild.
+- Compare value against the crossed bound using the percentage deviation.
+  > 50% deviation: severe. > 20%: moderate. Otherwise: mild.
 
 Special sections:
 - detected_sections lists medical section types found in the document
@@ -218,24 +217,3 @@ def parse_or_repair_json(text: str) -> dict:
         raise RuntimeError("LLM output truncated (likely token limit)")
 
     raise RuntimeError("LLM returned invalid JSON after repair")
-
-
-def validate_schema(data: dict):
-    """Lightweight check that required top-level keys exist."""
-    required_keys = [
-        "disclaimer",
-        "input_summary",
-        "abnormal_values",
-        "normal_values",
-        "medicines",
-        "overall_summary",
-        "questions_to_ask_doctor",
-        "next_steps",
-        "confidence_score",
-    ]
-    for key in required_keys:
-        if key not in data:
-            raise RuntimeError(f"LLM response missing key: {key}")
-
-    if not isinstance(data["confidence_score"], (int, float)):
-        raise RuntimeError("confidence_score must be a number")

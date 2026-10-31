@@ -22,13 +22,10 @@ from typing import Dict, List, Set, Tuple
 
 from app.models.extraction import ExtractedValue, ExtractionResult
 from app.services.catalog import TEST_CATALOG
+from app.services.units import unit_in, units_equal
 
 
-#
-# tests.json is the single source of truth.  Add or edit an entry there;
-# nothing here needs to change.
-#
-# Catalog fields consumed:
+# tests.json is the single source of truth.  Catalog fields consumed:
 #   hard_limit_min / hard_limit_max      — physiological impossibility bounds
 #   hard_limit_variants                  — {unit_string: [min, max]} overrides
 #                                          for tests with multiple numeric scales
@@ -65,41 +62,22 @@ HARD_LIMITS: Dict[str, Tuple[float, float]] = _build_hard_limits()
 HARD_LIMIT_VARIANTS: Dict[str, Dict[str, Tuple[float, float]]] = _build_hard_limit_variants()
 ALLOWED_UNIT_CLASSES: Dict[str, Set[str]] = _build_allowed_units()
 
-
-#
-# Old code that imported HARD_LIMITS or ALLOWED_UNIT_CLASSES directly still works;
-# those names now point to catalog-derived dicts rather than hard-coded literals.
-
-
-
-
-def _normalize_for_comparison(unit: str) -> str:
-    """Collapse unit to a canonical lowercase ASCII form for set comparison."""
-    u = unit.lower().strip()
-    # Greek mu and variants → u
-    u = u.replace("μ", "u").replace("µ", "u")
-    # Remove whitespace
-    u = u.replace(" ", "")
-    return u
-
-
-def _unit_in_allowed(unit: str, allowed: Set[str]) -> bool:
-    """Case-/unicode-insensitive membership check against an allowed set."""
-    u = _normalize_for_comparison(unit)
-    return any(_normalize_for_comparison(a) == u for a in allowed)
+# How much to trust a value given how its page was read.
+_TIER_CONFIDENCE = {
+    "digital_text": 1.0,
+    "paddle_table": 0.9,
+    "tesseract": 0.8,
+    "vlm": 0.75,
+}
+_UNKNOWN_TIER_CONFIDENCE = 0.7
+_FLAGGED_PENALTY = 0.5
 
 
 def _compute_confidence(tier: str, flagged: bool = False) -> float:
-    tier_weights = {
-        "digital_text": 1.0,
-        "paddle_table": 0.9,
-        "vlm":          0.75,
-    }
-    base = tier_weights.get(tier, 0.7)
+    base = _TIER_CONFIDENCE.get(tier, _UNKNOWN_TIER_CONFIDENCE)
     if flagged:
-        base *= 0.5
+        base *= _FLAGGED_PENALTY
     return round(min(base, 1.0), 2)
-
 
 
 def _check_consistency(values: List[ExtractedValue]) -> List[Tuple[str, str]]:
@@ -175,9 +153,8 @@ def validate(result: ExtractionResult) -> ExtractionResult:
             # Check for a unit-specific override first (e.g. HbA1c mmol/mol vs %)
             variants = HARD_LIMIT_VARIANTS.get(v.test_id)
             if variants and v.unit:
-                u_norm = _normalize_for_comparison(v.unit)
                 for variant_unit, variant_bounds in variants.items():
-                    if _normalize_for_comparison(variant_unit) == u_norm:
+                    if units_equal(variant_unit, v.unit):
                         limits = variant_bounds
                         break
 
@@ -193,7 +170,7 @@ def validate(result: ExtractionResult) -> ExtractionResult:
         if not reject:
             allowed = ALLOWED_UNIT_CLASSES.get(v.test_id)
             if allowed and v.unit:
-                if not _unit_in_allowed(v.unit, allowed):
+                if not unit_in(v.unit, allowed):
                     flag = True
                     notes.append(
                         f"Unit '{v.unit}' is not a recognised unit class for "

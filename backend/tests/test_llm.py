@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import patch, AsyncMock
-from app.services.llm import generate_explanation, generate_explanation_async
+from app.services.llm import generate_explanation_async
 
 
 GOOD_RESPONSE = {
@@ -69,9 +69,8 @@ async def test_generate_explanation_llm_failure(mock_get_provider):
 
     result = await generate_explanation_async({"tests": []})
 
-    assert result is not None
-    assert isinstance(result, dict)
-    assert result.get("confidence_score", 0) < 0.5
+    assert result["_fallback"] is True
+    assert result["abnormal_values"] == [] and result["normal_values"] == []
 
 
 @pytest.mark.asyncio
@@ -105,16 +104,6 @@ async def test_generate_explanation_retries(mock_get_provider):
     assert result is not None
     assert result.get("overall_summary") == "Test summary"
     assert mock_prov.generate.call_count == 2
-
-
-def test_generate_explanation_sync():
-    """Sync wrapper delegates correctly."""
-    with patch("app.services.llm.get_provider") as mock_get_provider:
-        mock_get_provider.return_value = _mock_provider(GOOD_RESPONSE)
-        result = generate_explanation({"tests": []})
-        assert result is not None
-        assert isinstance(result, dict)
-    assert isinstance(result, dict)
 
 
 class TestBuildMessages:
@@ -191,16 +180,16 @@ class TestBuildMessages:
         assert "is_abnormal" in payload_str
 
     def test_confidence_levels_in_system_prompt(self):
-        """System prompt must contain the three confidence thresholds."""
+        """System prompt must tell the LLM how to hedge low-confidence values."""
         from app.services.llm_providers.prompts import SYSTEM_PROMPT
 
-        assert "0.90" in SYSTEM_PROMPT or ">= 0.90" in SYSTEM_PROMPT or ">= 0.9" in SYSTEM_PROMPT
-        assert "0.70" in SYSTEM_PROMPT or "0.7" in SYSTEM_PROMPT
-        assert "< 0.70" in SYSTEM_PROMPT or "< 0.7" in SYSTEM_PROMPT
+        assert "extraction_confidence < 0.85" in SYSTEM_PROMPT
+        # Technical validator text is shown by the app, not pasted into prose.
+        assert "Do NOT copy validator_note" in SYSTEM_PROMPT
 
 
-class TestExtractionToParsedData:
-    """Unit tests for the refactored processor._extraction_to_parsed_data."""
+class TestBuildLlmPayload:
+    """Unit tests for pipeline.build_llm_payload."""
 
     def _make_extraction_result(self):
         from app.models.extraction import ExtractionResult, ExtractedValue, ExtractedMedicine
@@ -250,69 +239,69 @@ class TestExtractionToParsedData:
         ]
 
     def test_raw_text_absent_from_output(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        result = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        result = build_llm_payload(self._make_extraction_result(), self._make_pages())
         assert "raw_text" not in result
 
     def test_rejected_values_go_to_artifacts_not_tests(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        data = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        data = build_llm_payload(self._make_extraction_result(), self._make_pages())
         test_ids = [t["id"] for t in data["tests"]]
         artifact_ids = [a["test_id"] for a in data["extraction_artifacts"]]
         assert "rbc" not in test_ids
         assert "rbc" in artifact_ids
 
     def test_is_abnormal_correctly_set(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        data = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        data = build_llm_payload(self._make_extraction_result(), self._make_pages())
         hb = next(t for t in data["tests"] if t["id"] == "haemoglobin")
         gluc = next(t for t in data["tests"] if t["id"] == "glucose")
         assert hb["is_abnormal"] is True
         assert gluc["is_abnormal"] is False
 
     def test_confidence_score_in_each_test(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        data = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        data = build_llm_payload(self._make_extraction_result(), self._make_pages())
         for test in data["tests"]:
             assert "extraction_confidence" in test
             assert 0.0 <= test["extraction_confidence"] <= 1.0
 
     def test_document_summary_avg_confidence(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        data = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        data = build_llm_payload(self._make_extraction_result(), self._make_pages())
         summary = data["document_summary"]
         assert "avg_confidence" in summary
         assert isinstance(summary["avg_confidence"], float)
         assert 0.0 <= summary["avg_confidence"] <= 1.0
 
     def test_detected_sections_aggregated_from_pages(self):
-        from app.workers.processor import _extraction_to_parsed_data
+        from app.services.pipeline import build_llm_payload
         pages = self._make_pages(sections=["ecg", "radiology"])
-        data = _extraction_to_parsed_data(self._make_extraction_result(), pages)
+        data = build_llm_payload(self._make_extraction_result(), pages)
         assert "ecg" in data["detected_sections"]
         assert "radiology" in data["detected_sections"]
 
     def test_detected_sections_deduplicated(self):
         from app.models.extraction import PageContent
-        from app.workers.processor import _extraction_to_parsed_data
+        from app.services.pipeline import build_llm_payload
         pages = [
             PageContent(page_num=1, lines=[], raw_text="", detected_sections=["ecg"]),
             PageContent(page_num=2, lines=[], raw_text="", detected_sections=["ecg", "echo"]),
         ]
-        data = _extraction_to_parsed_data(self._make_extraction_result(), pages)
+        data = build_llm_payload(self._make_extraction_result(), pages)
         assert data["detected_sections"].count("ecg") == 1
 
     def test_validator_note_passed_for_flagged_only(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        data = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        data = build_llm_payload(self._make_extraction_result(), self._make_pages())
         gluc = next(t for t in data["tests"] if t["id"] == "glucose")
         hb = next(t for t in data["tests"] if t["id"] == "haemoglobin")
         assert gluc["validator_note"] == "Near lower limit"
         assert hb["validator_note"] == ""
 
     def test_document_summary_counts(self):
-        from app.workers.processor import _extraction_to_parsed_data
-        data = _extraction_to_parsed_data(self._make_extraction_result(), self._make_pages())
+        from app.services.pipeline import build_llm_payload
+        data = build_llm_payload(self._make_extraction_result(), self._make_pages())
         summary = data["document_summary"]
         assert summary["total_tests"] == 2
         assert summary["total_medicines"] == 1

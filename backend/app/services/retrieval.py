@@ -189,8 +189,3 @@ def index_documents(
         db.close()
 
     return len(documents)
-
-
-def reset_for_testing():
-    """Reset module state (for tests)."""
-    pass

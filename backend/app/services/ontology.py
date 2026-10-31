@@ -1,39 +1,32 @@
 """
 Ontology Normalizer — canonical unit conversions and catalog range back-fill.
 
-Runs AFTER medical_validator.validate().  Rejected values are left untouched.
+Runs BEFORE medical_validator.validate() so hard physiological limits are
+always compared in the catalog's canonical unit (a glucose of 5.5 mmol/L must
+not be rejected for being "below 10 mg/dL").
 
 Two responsibilities:
   1. Unit conversion — transforms region-specific or SI units to the canonical
      unit used in tests.json so that range comparison is apples-to-apples.
-     e.g. IFCC HbA1c mmol/mol → NGSP %, glucose mmol/L → mg/dL.
+     e.g. IFCC HbA1c mmol/mol → NGSP %, glucose mmol/L → mg/dL,
+     platelets 2,50,000 /cumm → 2.5 lakh/mcL.
+     The report's own reference range is converted with the same function so
+     value and range always share a unit.
 
   2. Catalog range back-fill — if the report did not contain a reference range
-     for a test, look it up from tests.json so the LLM has a concrete threshold.
+     for a test, look it up from tests.json (sex-specific when the patient's
+     sex was detected) so the LLM has a concrete threshold.
 
 Unit conversions are deterministic, closed-form arithmetic — no LLM calls.
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from app.models.extraction import ExtractedValue, ExtractionResult
-
-
-
-_CATALOG_PATH = Path(__file__).parent.parent / "catalog" / "tests.json"
-
-def _load_catalog() -> dict:
-    try:
-        with open(_CATALOG_PATH, encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception:
-        return {}
-
-_CATALOG: dict = _load_catalog()
+from app.services.catalog import TEST_CATALOG
+from app.services.units import count_unit_factor, unit_key
 
 
 #
@@ -56,15 +49,12 @@ _CONVERSIONS: dict[str, dict[str, Callable[[float], float]]] = {
     # Creatinine: μmol/L → mg/dL
     "creatinine": {
         "umol/l":  lambda v: round(v / 88.4, 2),
-        "μmol/l":  lambda v: round(v / 88.4, 2),
-        "µmol/l":  lambda v: round(v / 88.4, 2),
         "mmol/l":  lambda v: round(v * 11.312, 2),
     },
 
     # Uric acid: μmol/L → mg/dL
     "uric_acid": {
         "umol/l": lambda v: round(v / 59.485, 1),
-        "μmol/l": lambda v: round(v / 59.485, 1),
     },
 
     # Calcium: mmol/L → mg/dL
@@ -96,62 +86,120 @@ _CONVERSIONS: dict[str, dict[str, Callable[[float], float]]] = {
 }
 
 
+def _hard_limits(test_id: str) -> Optional[Tuple[float, float]]:
+    meta = TEST_CATALOG.get(test_id) or {}
+    if "hard_limit_min" in meta and "hard_limit_max" in meta:
+        return float(meta["hard_limit_min"]), float(meta["hard_limit_max"])
+    return None
 
-def _key(unit: str) -> str:
-    """Lowercase unit key for conversion lookup, strip Greek chars → ASCII."""
-    u = unit.lower().strip()
-    u = u.replace("μ", "u").replace("µ", "u").replace(" ", "")
-    return u
+
+def _plausible(test_id: str, value: float) -> bool:
+    limits = _hard_limits(test_id)
+    return limits is None or limits[0] <= value <= limits[1]
+
+
+def _count_conversion(test_id: str, value: float, unit: str) -> Optional[Callable[[float], float]]:
+    """Build a converter for count tests (catalog unit like 'lakh/mcL')."""
+    canonical = (TEST_CATALOG.get(test_id) or {}).get("unit", "")
+    target = count_unit_factor(canonical)
+    if target is None:
+        return None
+
+    source = count_unit_factor(unit) if unit else None
+    if source is not None:
+        if source == target:
+            # Same magnitude, different spelling ("/cumm" vs "cells/mcL").
+            return None if unit_key(unit) == unit_key(canonical) else (lambda v: v)
+        return lambda v: round(v * source / target, 2)
+
+    if unit:
+        return None  # some other, non-count unit — leave it to the validator
+
+    # No unit printed.  Labs drop the unit column surprisingly often; pick the
+    # first conventional magnitude that yields a physiologically possible value.
+    if _plausible(test_id, value):
+        return None
+    for assumed in (1e3, 1e5, 1e6, 1.0):
+        candidate = value * assumed / target
+        if _plausible(test_id, candidate):
+            return lambda v, a=assumed: round(v * a / target, 2)
+    return None
+
+
+def convert_to_canonical(test_id: str, value: Optional[float], unit: str) -> Tuple[Optional[float], str, bool]:
+    """Convert *value* (in *unit*) to the catalog's canonical unit for *test_id*.
+
+    Returns ``(value, unit, converted)``.  Pure function — used both by the
+    parser (to score candidates in the right unit) and by ``normalize``.
+    """
+    fn = _converter(test_id, value, unit)
+    if fn is None or value is None:
+        return value, unit, False
+    canonical = (TEST_CATALOG.get(test_id) or {}).get("unit") or unit
+    return fn(value), canonical, True
+
+
+def _converter(test_id: str, value: Optional[float], unit: str) -> Optional[Callable[[float], float]]:
+    if value is None:
+        return None
+    fn = (_CONVERSIONS.get(test_id) or {}).get(unit_key(unit or ""))
+    if fn is not None:
+        return fn
+    return _count_conversion(test_id, value, unit or "")
 
 
 def _apply_unit_conversion(v: ExtractedValue) -> None:
-    """Mutate v in-place: convert value_numeric and unit to canonical form."""
-    conversions_for_test = _CONVERSIONS.get(v.test_id)
-    if not conversions_for_test or v.value_numeric is None:
-        return
-
-    fn = conversions_for_test.get(_key(v.unit))
+    """Mutate v in-place: convert value, unit AND the report's range to canonical form."""
+    fn = _converter(v.test_id, v.value_numeric, v.unit)
     if fn is None:
         return
 
-    original_unit   = v.unit
-    original_value  = v.value_numeric
+    original_unit = v.unit
+    original_value = v.value_numeric
     v.value_numeric = fn(original_value)
+    if v.ref_min is not None:
+        v.ref_min = fn(v.ref_min)
+    if v.ref_max is not None:
+        v.ref_max = fn(v.ref_max)
 
-    # Determine canonical unit by checking what the catalog specifies
-    catalog_entry = _CATALOG.get(v.test_id, {})
-    canonical_unit = catalog_entry.get("unit", "")
+    canonical_unit = (TEST_CATALOG.get(v.test_id) or {}).get("unit", "")
     if canonical_unit:
         v.unit = canonical_unit
-    # If catalog doesn't list one, leave v.unit as-is (caller decides)
 
-    # Append conversion lineage to validator_note for traceability
-    note = (
-        f"Unit converted: {original_value} {original_unit} "
-        f"→ {v.value_numeric} {v.unit}"
+    # Only record a conversion the patient would notice — not a respelling
+    # like "lakhs/cumm" → "lakh/mcL".
+    if v.value_numeric != original_value:
+        v.original_value, v.original_unit = original_value, original_unit
+
+
+def catalog_range(test_id: str, sex: Optional[str] = None) -> Tuple[Optional[float], Optional[float]]:
+    """Typical range from tests.json, sex-specific when available."""
+    entry = TEST_CATALOG.get(test_id) or {}
+    ranges = entry.get("ranges") or {}
+    chosen = (ranges.get(sex) if sex else None) or ranges.get("all") or {}
+    lo = chosen.get("min", entry.get("normal_min"))
+    hi = chosen.get("max", entry.get("normal_max"))
+    return (
+        float(lo) if lo is not None else None,
+        float(hi) if hi is not None else None,
     )
-    v.validator_note = (v.validator_note + "; " if v.validator_note else "") + note
 
 
-def _apply_catalog_ranges(v: ExtractedValue) -> None:
-    """Fill ref_min / ref_max from the catalog if the report did not supply them."""
-    if v.ref_min is not None and v.ref_max is not None:
-        return  # report-specific range available, trust it
+def _apply_catalog_ranges(v: ExtractedValue, sex: Optional[str] = None) -> None:
+    """Fill ref_min / ref_max from the catalog if the report did not supply any range.
 
-    entry = _CATALOG.get(v.test_id, {})
-    if not entry:
+    A one-sided printed range ("< 200", "> 40") is the lab's intent and is kept
+    as-is rather than being completed with catalog numbers.
+    """
+    if v.ref_min is not None or v.ref_max is not None:
+        v.ref_source = v.ref_source or "report"
         return
 
-    if v.ref_min is None:
-        normal_min = entry.get("normal_min")
-        if normal_min is not None:
-            v.ref_min = float(normal_min)
-
-    if v.ref_max is None:
-        normal_max = entry.get("normal_max")
-        if normal_max is not None:
-            v.ref_max = float(normal_max)
-
+    lo, hi = catalog_range(v.test_id, sex)
+    if lo is None and hi is None:
+        return
+    v.ref_min, v.ref_max = lo, hi
+    v.ref_source = "catalog"
 
 
 def normalize(result: ExtractionResult) -> ExtractionResult:
@@ -164,6 +212,6 @@ def normalize(result: ExtractionResult) -> ExtractionResult:
         if v.validator_status == "rejected":
             continue
         _apply_unit_conversion(v)
-        _apply_catalog_ranges(v)
+        _apply_catalog_ranges(v, result.patient_sex)
 
     return result

@@ -1,14 +1,14 @@
 import logging
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from app.core.config import settings
 
 
 class StructuredFormatter(logging.Formatter):
     def format(self, record):
         log_data = {
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": record.getMessage(),
@@ -27,7 +27,7 @@ def setup_logging():
     root = logging.getLogger()
     root.setLevel(settings.LOG_LEVEL)
 
-    handler = logging.StreamHandler(sys.stdout)  # 👈 stdout for Docker
+    handler = logging.StreamHandler(sys.stdout)  # stdout for Docker log collection
     formatter = StructuredFormatter()
     handler.setFormatter(formatter)
 

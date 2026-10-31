@@ -18,7 +18,7 @@ from app.db.base import Base
 from app.api.deps import get_db
 from app.api.routes.upload import router as upload_router
 from app.api.routes.status import router as status_router
-from app.api.routes.result_routes import router as result_router
+from app.api.routes.result import router as result_router
 from app.models.job import Job
 from app.models.result import Result
 from app.core.constants import JOB_STATUS_QUEUED, STAGE_UPLOADING
@@ -160,7 +160,7 @@ def test_result_failed_job(client, db_session):
     assert "OCR failure" in resp.json()["detail"]
 
 
-@patch("app.api.routes.result_routes.get_cached_result")
+@patch("app.api.routes.result.get_cached_result")
 def test_result_from_cache(mock_cache, client, db_session):
     job = Job(
         id="cached_job",
@@ -199,8 +199,8 @@ def test_result_from_cache(mock_cache, client, db_session):
     assert data["overall_summary"] == "All good"
 
 
-@patch("app.api.routes.result_routes.get_cached_result", return_value=None)
-@patch("app.api.routes.result_routes.set_cached_result")
+@patch("app.api.routes.result.get_cached_result", return_value=None)
+@patch("app.api.routes.result.set_cached_result")
 def test_result_from_db(mock_set_cache, mock_get_cache, client, db_session):
     job = Job(
         id="db_job",

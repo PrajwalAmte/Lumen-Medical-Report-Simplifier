@@ -1,37 +1,36 @@
+"""Periodic retention cleanup inside the API process."""
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
+
+from app.core.config import settings
+from app.core.logging import get_logger
 from app.db.session import SessionLocal
 from app.services.job_lifecycle import cleanup_old_jobs
-from app.core.logging import get_logger
-from app.core.config import settings
 
-logger = get_logger("scheduler")
+logger = get_logger(__name__)
 
-scheduler = BackgroundScheduler()
+_scheduler = BackgroundScheduler()
 
 
-def run_cleanup_job():
-    logger.info("Running scheduled cleanup job")
-
-    db = SessionLocal()
+def run_cleanup_job() -> None:
     try:
-        result = cleanup_old_jobs(db)
-        logger.info(f"Cleanup result: {result}")
-    except Exception as e:
-        logger.error(f"Scheduled cleanup failed: {e}", exc_info=True)
-    finally:
-        db.close()
+        with SessionLocal() as db:
+            logger.info("Scheduled cleanup result: %s", cleanup_old_jobs(db))
+    except Exception:
+        logger.exception("Scheduled cleanup failed")
 
 
-def start_scheduler():
-    logger.info("Starting background scheduler")
-
-    scheduler.add_job(
+def start_scheduler() -> None:
+    _scheduler.add_job(
         run_cleanup_job,
         trigger=IntervalTrigger(hours=settings.CLEANUP_INTERVAL_HOURS),
-        id="daily_cleanup",
-        name="Daily cleanup job",
+        id="retention_cleanup",
         replace_existing=True,
     )
+    _scheduler.start()
 
-    scheduler.start()
+
+def stop_scheduler() -> None:
+    if _scheduler.running:
+        _scheduler.shutdown(wait=False)

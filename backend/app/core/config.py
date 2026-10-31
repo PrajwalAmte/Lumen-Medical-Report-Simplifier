@@ -1,40 +1,34 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import field_validator
-from typing import List, Optional
-import os
+from typing import List, Optional, Union
 
-# Base directory (used by relative path settings)
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Application settings — all values overridable via environment variables."""
+    """Application settings — all values overridable via environment variables or .env."""
 
     APP_NAME: str = "Lumen"
     ENV: str = "development"
-    IS_PROD: bool = False
 
-    DATABASE_URL: str = os.getenv(
-        "DATABASE_URL",
-        "sqlite:////data/lumen.db"
-    )
+    DATABASE_URL: str = "sqlite:////data/lumen.db"
 
     REDIS_URL: str = "redis://redis:6379/0"
     QUEUE_NAME: str = "lumen_jobs"
     REDIS_RESULT_TTL_SECONDS: int = 86400
 
-    STORAGE_TYPE: str = "s3"
-    STORAGE_PATH: Optional[str] = None
+    STORAGE_TYPE: str = "s3"                # s3 | local
+    STORAGE_PATH: Optional[str] = None       # local mode root (default ./storage)
     S3_BUCKET: Optional[str] = None
     S3_REGION: str = "ap-south-1"
-    S3_TTL_DAYS: int = 7
 
     MAX_FILE_SIZE_MB: int = 10
-    MAX_FILE_SIZE_BYTES: int = 10 * 1024 * 1024
     ALLOWED_EXTENSIONS: List[str] = [".pdf", ".jpg", ".jpeg", ".png"]
 
-    CORS_ORIGINS: List[str] = ["*"]
-    RATE_LIMIT_PER_MINUTE: int = 10
+    # Union with str lets a plain "http://a.com,http://b.com" env value through
+    # (pydantic-settings otherwise insists on JSON for list fields and crashes).
+    CORS_ORIGINS: Union[List[str], str] = ["*"]
+    RATE_LIMIT_PER_MINUTE: int = 10          # uploads per IP per minute
+    RATE_LIMIT_POLL_PER_MINUTE: int = 120    # status/result reads per IP per minute
 
     # ------------------------------------------------------------------
     #  LLM configuration
@@ -73,10 +67,8 @@ class Settings(BaseSettings):
     JINA_DIMENSIONS: int = 512
     RAG_TOP_K: int = 5
 
-    OCR_ENGINE: str = "tesseract"
-
     # ------------------------------------------------------------------
-    #  Vision LLM tier (Phase 4) — complex/degraded/multi-modal pages
+    #  Vision LLM tier — complex/degraded/multi-modal pages
     # ------------------------------------------------------------------
     VISION_ENABLED: bool = True
     # "openai" uses GPT-4o; "local" uses Ollama (PHI-compliant, on-premise)
@@ -103,11 +95,18 @@ class Settings(BaseSettings):
     # Watchdog: maximum minutes a job can stay in "processing" before
     # it is considered stuck (worker crash recovery).
     STUCK_JOB_TIMEOUT_MINUTES: int = 10
-    # How often (in seconds) the worker polls for orphaned "queued" jobs
-    # that were never pushed to Redis (issue #18 safety net).
+    # How often (in seconds) the worker polls the DB for queued jobs Redis
+    # never delivered, and for stuck jobs to recover.
     QUEUED_POLL_INTERVAL_SEC: int = 30
-    # Number of worker threads that run pipeline jobs concurrently.
+    # Jobs one worker process runs concurrently.
     WORKER_CONCURRENCY: int = 4
+    # Hard ceiling on one job's wall-clock time; the job fails with a clear
+    # message instead of spinning forever.  Must stay below the stuck-job timeout.
+    JOB_TIMEOUT_SEC: int = 300
+    # A job that crashes the worker this many times is failed, not re-queued.
+    MAX_JOB_ATTEMPTS: int = 2
+    # PDFs longer than this are rejected with a friendly message (OCR cost).
+    MAX_PDF_PAGES: int = 30
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
@@ -116,24 +115,27 @@ class Settings(BaseSettings):
             return [i.strip() for i in v.split(",")]
         return v
 
-    @field_validator("GROQ_API_KEY")
+    @field_validator("GROQ_API_KEY", "OPENAI_API_KEY", "JINA_API_KEY", "S3_BUCKET")
     @classmethod
-    def validate_groq_key(cls, v):
-        if v in ("", None):
-            return None
-        return v
+    def empty_as_none(cls, v):
+        return v or None
+
+    @model_validator(mode="after")
+    def check_consistency(self) -> "Settings":
+        if self.ENV == "production" and self.LLM_PROVIDER == "groq" and not self.GROQ_API_KEY:
+            raise ValueError("GROQ_API_KEY must be set in production when LLM_PROVIDER=groq")
+        if self.STORAGE_TYPE == "s3" and not self.S3_BUCKET:
+            raise ValueError("S3_BUCKET must be set when STORAGE_TYPE=s3")
+        if self.JOB_TIMEOUT_SEC >= self.STUCK_JOB_TIMEOUT_MINUTES * 60:
+            raise ValueError("JOB_TIMEOUT_SEC must be shorter than STUCK_JOB_TIMEOUT_MINUTES")
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=True,
-        extra="ignore"
+        extra="ignore",
     )
 
+
 settings = Settings()
-
-if settings.ENV == "production" and settings.LLM_PROVIDER == "groq" and not settings.GROQ_API_KEY:
-    raise RuntimeError("GROQ_API_KEY must be set in production when LLM_PROVIDER=groq")
-
-if settings.STORAGE_TYPE == "s3" and not settings.S3_BUCKET:
-    raise RuntimeError("S3_BUCKET must be set when STORAGE_TYPE=s3")

@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import {
-  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Info,
@@ -10,6 +9,8 @@ import {
   HelpCircle,
 } from 'lucide-react';
 import type { AbnormalValue } from '../types';
+import { InfoList } from './InfoList';
+import { ReviewBadge, ValueNotes } from './ValueNotes';
 
 interface Props {
   values: AbnormalValue[];
@@ -56,7 +57,7 @@ export const AbnormalValuesTab: React.FC<Props> = ({ values }) => {
   if (!values || values.length === 0) {
     return (
       <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 text-gray-600">
-        No abnormal values detected
+        None of the values we found are outside their reference range.
       </div>
     );
   }
@@ -68,29 +69,36 @@ export const AbnormalValuesTab: React.FC<Props> = ({ values }) => {
         const sc = getSeverityClasses(value.severity);
 
         return (
-          <div key={idx} className={`bg-white rounded-lg shadow-sm border-l-4 ${sc.border} overflow-hidden`}>
+          <div key={value.test_id || `${value.test_name}-${idx}`} className={`bg-white rounded-lg shadow-sm border-l-4 ${sc.border} overflow-hidden`}>
             <button
               onClick={() => setExpandedName(isExpanded ? null : value.test_name)}
+              aria-expanded={isExpanded}
               className="w-full p-6 text-left hover:bg-gray-50 transition-colors"
             >
               <div className="flex items-center justify-between">
                 <div className="flex-1">
-                  <div className="flex items-center gap-3 mb-2">
+                  <div className="flex flex-wrap items-center gap-2 mb-2">
                     <h3 className="text-lg font-bold text-gray-900">{value.test_name}</h3>
                     <span className={`px-2 py-1 ${sc.bg} text-xs font-medium rounded uppercase`}>
-                      {value.severity}
+                      {value.direction ? `${value.direction} · ` : ''}{value.severity}
                     </span>
+                    <ReviewBadge value={value} />
                   </div>
-                  <div className="flex items-center gap-4 text-sm">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                     <div>
                       <span className="text-gray-600">Your Value: </span>
                       <span className={`font-bold ${sc.value}`}>{value.value}</span>
                     </div>
                     <div>
-                      <span className="text-gray-600">Normal Range: </span>
+                      <span className="text-gray-600">
+                        {value.range_source === 'catalog' ? 'Typical Range: ' : 'Normal Range: '}
+                      </span>
                       <span className="font-medium text-gray-900">{value.normal_range}</span>
                     </div>
                   </div>
+                  {!isExpanded && value.review_note && (
+                    <p className="mt-2 text-xs text-amber-800">{value.review_note}</p>
+                  )}
                 </div>
                 {isExpanded ? (
                   <ChevronUp className="w-5 h-5 text-gray-400 flex-shrink-0" />
@@ -107,73 +115,15 @@ export const AbnormalValuesTab: React.FC<Props> = ({ values }) => {
                     <Info className="w-4 h-4" /> What This Means
                   </h4>
                   <p className="text-gray-700">{value.what_it_means}</p>
+                  <ValueNotes value={value} />
                 </div>
 
-                {value.common_causes && value.common_causes.length > 0 && (
-                  <div>
-                    <h4 className="text-sm font-semibold text-gray-900 mb-2 flex items-center gap-2">
-                      <Search className="w-4 h-4" /> Common Causes
-                    </h4>
-                    <ul className="space-y-1">
-                      {value.common_causes.map((cause, i) => (
-                        <li key={i} className="flex items-start gap-2 text-gray-700 text-sm">
-                          <span className="text-gray-400 mt-1">•</span>
-                          <span>{cause}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
+                <InfoList title="Common Causes" items={value.common_causes} icon={Search} />
                 <div className="grid md:grid-cols-2 gap-4">
-                  {value.lifestyle_recommendations && value.lifestyle_recommendations.length > 0 && (
-                    <div className="bg-blue-50 rounded-lg p-4">
-                      <h4 className="text-sm font-semibold text-blue-900 mb-2 flex items-center gap-2">
-                        <Heart className="w-4 h-4" /> Lifestyle Changes
-                      </h4>
-                      <ul className="space-y-1">
-                        {value.lifestyle_recommendations.map((rec, i) => (
-                          <li key={i} className="flex items-start gap-2 text-blue-800 text-sm">
-                            <span className="text-blue-400 mt-1">•</span>
-                            <span>{rec}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {value.dietary_recommendations && value.dietary_recommendations.length > 0 && (
-                    <div className="bg-green-50 rounded-lg p-4">
-                      <h4 className="text-sm font-semibold text-green-900 mb-2 flex items-center gap-2">
-                        <Utensils className="w-4 h-4" /> Dietary Changes
-                      </h4>
-                      <ul className="space-y-1">
-                        {value.dietary_recommendations.map((rec, i) => (
-                          <li key={i} className="flex items-start gap-2 text-green-800 text-sm">
-                            <span className="text-green-400 mt-1">•</span>
-                            <span>{rec}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
+                  <InfoList title="Lifestyle Changes" items={value.lifestyle_recommendations} tone="blue" icon={Heart} />
+                  <InfoList title="Dietary Changes" items={value.dietary_recommendations} tone="green" icon={Utensils} />
                 </div>
-
-                {value.what_to_ask_doctor && value.what_to_ask_doctor.length > 0 && (
-                  <div className="bg-purple-50 rounded-lg p-4">
-                    <h4 className="text-sm font-semibold text-purple-900 mb-2 flex items-center gap-2">
-                      <HelpCircle className="w-4 h-4" /> Questions for Your Doctor
-                    </h4>
-                    <ul className="space-y-1">
-                      {value.what_to_ask_doctor.map((q, i) => (
-                        <li key={i} className="flex items-start gap-2 text-purple-800 text-sm">
-                          <span className="text-purple-400 mt-1">•</span>
-                          <span>{q}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+                <InfoList title="Questions for Your Doctor" items={value.what_to_ask_doctor} tone="purple" icon={HelpCircle} />
               </div>
             )}
           </div>

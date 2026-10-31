@@ -12,13 +12,25 @@ export interface StatusResponse {
   progress: number;
   stage: string;
   updated_at: string;
+  error_message?: string | null;
 }
 
-export interface AbnormalValue {
+// Extraction provenance shared by abnormal and normal values.
+export interface ValueProvenance {
+  test_id?: string;
+  source_page?: number;
+  extraction_confidence?: number;
+  range_source?: 'report' | 'catalog' | null;
+  review_note?: string | null;
+  conversion_note?: string | null;
+}
+
+export interface AbnormalValue extends ValueProvenance {
   test_name: string;
   value: string;
   normal_range: string;
   severity: "mild" | "moderate" | "severe" | "critical" | "low" | "high" | "unknown";
+  direction?: "high" | "low" | null;
   what_it_means: string;
   common_causes: string[];
   health_risks?: string[];
@@ -27,7 +39,7 @@ export interface AbnormalValue {
   what_to_ask_doctor: string[];
 }
 
-export interface NormalValue {
+export interface NormalValue extends ValueProvenance {
   test_name: string;
   value: string;
   normal_range: string;
@@ -92,6 +104,7 @@ export interface ResultResponse {
   next_steps: string[];
   lifestyle_action_plan?: LifestyleActionPlan;
   red_flags?: string[];
+  extraction_warnings?: string[];
   confidence_score: number;
   metadata: Metadata;
 }

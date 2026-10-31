@@ -3,8 +3,10 @@ export const API_CONFIG = {
   API_KEY: import.meta.env.VITE_API_KEY || '',
   POLLING_INTERVAL_MS: 2000,
   POLLING_TIMEOUT_MS: 300000,
-  MAX_RETRIES: 5,
-  RETRY_BACKOFF_MS: 1000,
+  // Give up waiting on a single analysis after this long (backend caps a job at 5 min).
+  OVERALL_TIMEOUT_MS: 360000,
+  // Consecutive transient status-check failures tolerated before giving up.
+  MAX_POLL_FAILURES: 15,
   FILE_VALIDATION: {
     MAX_SIZE_MB: 10,
     ALLOWED_TYPES: ['application/pdf', 'image/jpeg', 'image/png'],

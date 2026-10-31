@@ -1,23 +1,33 @@
+"""
+Medical catalogs loaded once at import time (app/catalog/*.json).
+
+TEST_CATALOG      test_id → reference data (aliases, units, ranges, hard limits)
+MEDICINE_CATALOG  medicine_id → drug information
+SYNONYMS          alternative name → test_id or medicine_id
+UNITS             printed unit spelling (lowercase) → canonical spelling
+"""
+
 import json
-import os
+from pathlib import Path
 from typing import Dict
 
-BASE_PATH = os.path.join(os.path.dirname(__file__), "..", "catalog")
+_CATALOG_DIR = Path(__file__).resolve().parent.parent / "catalog"
+
 
 def _load_json(filename: str) -> Dict:
-    path = os.path.join(BASE_PATH, filename)
-    with open(path, "r", encoding="utf-8") as f:
+    with open(_CATALOG_DIR / filename, encoding="utf-8") as f:
         return json.load(f)
 
-TEST_CATALOG = _load_json("tests.json")
-MEDICINE_CATALOG = _load_json("medicines.json")
-SYNONYMS = _load_json("synonyms.json")
-UNITS = _load_json("units.json")
+
+def _load_tests() -> Dict[str, dict]:
+    # tests.json carries bookkeeping records (e.g. "_metadata") next to tests.
+    return {
+        key: entry for key, entry in _load_json("tests.json").items()
+        if not key.startswith("_") and isinstance(entry, dict)
+    }
 
 
-def reload_catalog():
-    global TEST_CATALOG, MEDICINE_CATALOG, SYNONYMS, UNITS
-    TEST_CATALOG = _load_json("tests.json")
-    MEDICINE_CATALOG = _load_json("medicines.json")
-    SYNONYMS = _load_json("synonyms.json")
-    UNITS = _load_json("units.json")
+TEST_CATALOG: Dict[str, dict] = _load_tests()
+MEDICINE_CATALOG: Dict[str, dict] = _load_json("medicines.json")
+SYNONYMS: Dict[str, str] = _load_json("synonyms.json")
+UNITS: Dict[str, str] = _load_json("units.json")

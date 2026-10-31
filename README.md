@@ -46,20 +46,28 @@ flowchart TB
 
 ## What lives where
 
-- **API routes** — request validation and response shaping: [backend/app/api/routes](backend/app/api/routes)
-- **Services** — OCR, parsing, LLM, RAG, storage, cache, job lifecycle: [backend/app/services](backend/app/services)
-- **Document classifier** — selects extraction tier (digital / structural / vision): [backend/app/services/document_classifier.py](backend/app/services/document_classifier.py)
-- **Structural OCR** — PaddleOCR PPStructure table extraction for scanned reports: [backend/app/services/structural_ocr.py](backend/app/services/structural_ocr.py)
-- **Medical validator** — physiological hard limits, unit coherence, inter-test consistency: [backend/app/services/medical_validator.py](backend/app/services/medical_validator.py)
-- **Ontology normalizer** — LOINC canonical IDs, synonym resolution, unit conversion: [backend/app/services/ontology.py](backend/app/services/ontology.py)
-- **LLM providers** — pluggable Groq / OpenAI / Llama explanation backends: [backend/app/services/llm_providers](backend/app/services/llm_providers)
-- **Vision providers** — pluggable GPT-4o / Gemini / local Qwen2-VL extraction backends: [backend/app/services/vision_providers](backend/app/services/vision_providers)
-- **Extraction model** — intermediate representation (`ExtractedValue`, `ExtractionResult`, `PageContent`): [backend/app/models/extraction.py](backend/app/models/extraction.py)
-- **Medical catalogs** — expanded lab test panels, 494 drugs (from RxNorm), synonyms, units: [backend/app/catalog](backend/app/catalog)
-- **Domain models** — job and result ORM + Pydantic schemas: [backend/app/models](backend/app/models)
-- **Ingestion scripts** — RxNorm drug pull, LOINC test import, pgvector indexer: [backend/scripts](backend/scripts)
-- **Frontend pages** — upload → processing → result flow: [frontend/src/pages](frontend/src/pages)
-- **Training module** — data collection and fine-tuning for OpenBioLLM-8B: [training/](training/)
+**Backend** ([backend/app](backend/app))
+
+| Area | Module | Responsibility |
+|---|---|---|
+| API | [api/routes](backend/app/api/routes) | `upload`, `status`, `result`, `admin` — validation and response shaping only |
+| Worker | [workers/processor.py](backend/app/workers/processor.py) | Pulls jobs (Redis + DB poll), runs the pipeline with a timeout, recovers crashed jobs |
+| Job state | [services/job_store.py](backend/app/services/job_store.py) | Repository for every job transition (atomic claim, advance, complete, fail, requeue) |
+| Pipeline | [services/pipeline.py](backend/app/services/pipeline.py) | extract → parse → normalize → validate → explain → reconcile; no DB or queue knowledge |
+| Text extraction | [services/ocr.py](backend/app/services/ocr.py), [structural_ocr.py](backend/app/services/structural_ocr.py), [vision_extractor.py](backend/app/services/vision_extractor.py), [document_classifier.py](backend/app/services/document_classifier.py) | PDF text layer, Tesseract, PaddleOCR tables, vision LLM |
+| Parsing | [services/parser/](backend/app/services/parser) | `lines` (row type), `aliases` (test names), `reader` (value/unit/flag/range), `scoring`, `medicines`, `patient` |
+| Units | [services/units.py](backend/app/services/units.py) | Unit spelling, OCR repair, cell-count scaling — shared by parser, ontology, validator |
+| Normalization | [services/ontology.py](backend/app/services/ontology.py) | Converts values *and* printed ranges to catalog units; sex-specific typical ranges |
+| Validation | [services/medical_validator.py](backend/app/services/medical_validator.py) | Physiological hard limits, unit coherence, inter-test consistency |
+| Explanation | [services/llm.py](backend/app/services/llm.py), [llm_providers/](backend/app/services/llm_providers) | Retry + fallback; template-method providers (OpenAI-compatible: Groq/OpenAI; Llama) |
+| Reconciliation | [services/reconciler.py](backend/app/services/reconciler.py) | Extraction is ground truth for values/ranges/flags; LLM text only; drops hallucinations |
+| Patient-facing errors | [core/errors.py](backend/app/core/errors.py) | Every failure message a patient can see |
+| Catalogs | [catalog/](backend/app/catalog) | Tests, medicines (RxNorm), synonyms, units |
+| Schema | [alembic/versions/0001_initial_schema.py](backend/alembic/versions/0001_initial_schema.py) | Single migration: jobs, results, pgvector knowledge base |
+
+**Frontend** ([frontend/src](frontend/src)) — pages (`Upload`, `Processing`, `Result`), hooks (`useJobStatus` polling, `useResult` fetching), presentational components, and the Axios client in `api/`.
+
+**Training** ([training/](training/)) — offline data collection and fine-tuning for OpenBioLLM-8B.
 
 ## Technical details
 
@@ -96,30 +104,38 @@ Five containers managed by `docker-compose.yml`:
 | `GET` | `/status/{job_id}` | API key | Job progress and current stage |
 | `GET` | `/result/{job_id}` | API key | Final structured result (cache-first) |
 | `GET` | `/health` | — | Liveness check |
-| `POST` | `/admin/cleanup` | Admin token | Trigger job expiry and file cleanup |
+| `POST` | `/admin/cleanup` | Admin token (`X-Admin-Token`) | Trigger job expiry and file cleanup |
 
 ### Worker pipeline
 
 ```
-1. Download (S3)
-2. Classify document  →  DocumentProfile (tier, sections, scan quality)
-3. Extract (tier-routed)
-   └── Tier 0: pdfplumber + line-classifier parser
-   └── Tier 1: PaddleOCR PPStructure → cell mapping
+1. Download (S3 or local storage)
+2. Classify + extract (tier-routed, per page)
+   └── Tier 0: pdfplumber text layer (pages with a real text layer)
+   └── Tier 1: PaddleOCR PPStructure for ruled tables
+   └── Tier 1b: Tesseract (EXIF-rotated, upscaled, Otsu-binarised)
    └── Tier 2: Vision LLM with section-aware prompts
-4. Validate            →  MedicalValidator (hard limits, unit coherence, inter-test logic)
-5. Normalize           →  OntologyNormalizer (canonical IDs, unit conversion, ref-range unification)
+3. Parse               →  longest-alias matching, value/unit/flag/range reader, patient sex
+4. Normalize           →  OntologyNormalizer (unit conversion of value AND printed range,
+                          cell-count scaling, sex-specific typical ranges)
+5. Validate            →  MedicalValidator (hard limits in canonical units, unit coherence,
+                          inter-test logic)
 6. RAG retrieval       →  pgvector nearest-neighbour search
 7. Explain             →  LLM receives ExtractionResult JSON, not raw text
-8. Sanitize + Store    →  result_sanitizer → DB + Redis
+8. Reconcile           →  extraction is ground truth for values, ranges, abnormal flags;
+                          LLM text kept only for matching tests; hallucinations dropped
+9. Sanitize + Store    →  result_sanitizer → DB + Redis
 ```
 
 - CPU-bound steps (OCR, parsing, validation) run in a `ThreadPoolExecutor`
 - LLM call is fully async
 - Up to `WORKER_CONCURRENCY` jobs run concurrently (default: 4)
-- Startup watchdog re-queues jobs stuck in `processing` (crash recovery)
-- DB-poll loop catches jobs that never reached Redis
-- Rejected values (failed hard limits) go to `extraction_artifacts` in the result — visible to the user, not silently discarded
+- Jobs are claimed atomically (queued → processing), so the Redis consumer and DB poller never double-process
+- Each job is capped at `JOB_TIMEOUT_SEC`; crash-looping jobs fail after `MAX_JOB_ATTEMPTS`
+- Watchdog re-queues jobs stuck in `processing` on startup and on every poll cycle
+- DB-poll loop catches jobs that never reached Redis; the app keeps working (degraded) if Redis is down
+- Failures carry a plain-language reason (locked PDF, unreadable photo, too many pages) shown in the UI
+- Rejected values (failed hard limits) surface as `extraction_warnings` in the result — visible to the user, not silently discarded
 
 ### Medical catalogs
 
@@ -232,7 +248,7 @@ All five containers start automatically. The API is available at `http://localho
 ## Navigating the codebase
 
 1. **API contract** — start at [backend/app/api/routes](backend/app/api/routes) for request/response shapes
-2. **Job execution** — trace into [backend/app/workers/processor.py](backend/app/workers/processor.py) for the full 8-stage pipeline
+2. **Job execution** — [backend/app/workers/processor.py](backend/app/workers/processor.py) (worker loop) → [backend/app/services/pipeline.py](backend/app/services/pipeline.py) (the analysis stages) → [backend/app/services/reconciler.py](backend/app/services/reconciler.py) (final result)
 3. **Extraction model** — [backend/app/models/extraction.py](backend/app/models/extraction.py) is the intermediate representation that connects all pipeline stages
 4. **Tier routing** — [backend/app/services/document_classifier.py](backend/app/services/document_classifier.py) decides which extraction path each document takes
 5. **Validation rules** — [backend/app/services/medical_validator.py](backend/app/services/medical_validator.py) for hard limits and inter-test logic

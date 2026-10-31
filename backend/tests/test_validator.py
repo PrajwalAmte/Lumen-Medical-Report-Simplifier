@@ -17,8 +17,6 @@ from app.services.medical_validator import (
     validate,
     HARD_LIMITS,
     ALLOWED_UNIT_CLASSES,
-    _unit_in_allowed,
-    _normalize_for_comparison,
     _compute_confidence,
 )
 
@@ -211,24 +209,6 @@ class TestConsistencyCheck:
         assert lymp_result.validator_status == "flagged"
         assert "column" in lymp_result.validator_note.lower() or "sum" in lymp_result.validator_note.lower()
 
-
-
-class TestUnitInAllowed:
-    def test_meq_l_matches(self):
-        assert _unit_in_allowed("mEq/L", {"meq/l", "mmol/l"})
-
-    def test_mmol_l_matches(self):
-        assert _unit_in_allowed("mmol/L", {"meq/l", "mmol/l"})
-
-    def test_mg_dl_does_not_match_electrolyte_set(self):
-        assert not _unit_in_allowed("mg/dL", {"meq/l", "mmol/l"})
-
-    def test_greek_mu_normalised(self):
-        # μIU/mL and uIU/mL should be equivalent
-        assert _unit_in_allowed("μIU/mL", {"uiu/ml", "miu/ml"})
-
-    def test_percent_matches_hba1c_set(self):
-        assert _unit_in_allowed("%", {"%", "percent", "mmol/mol"})
 
 
 

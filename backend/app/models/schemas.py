@@ -18,6 +18,7 @@ class StatusResponse(BaseModel):
     progress: int  # Percentage complete (0-100)
     stage: str  # Current processing stage
     updated_at: datetime  # Last update timestamp
+    error_message: Optional[str] = None  # Patient-friendly reason when status == failed
 
 
 class AbnormalValue(BaseModel):
@@ -33,9 +34,14 @@ class AbnormalValue(BaseModel):
     health_risks: Optional[List[str]] = None
     lifestyle_recommendations: Optional[List[str]] = None
     dietary_recommendations: Optional[List[str]] = None
+    direction: Optional[str] = None  # "high" | "low"
     # Extraction traceability — added by the new pipeline
+    test_id: Optional[str] = None
     source_page: Optional[int] = None
     extraction_confidence: Optional[float] = None
+    range_source: Optional[str] = None      # "report" | "catalog" (typical range)
+    review_note: Optional[str] = None       # "please compare with your report" hint
+    conversion_note: Optional[str] = None   # unit conversion shown to the patient
 
 
 class NormalValue(BaseModel):
@@ -45,8 +51,12 @@ class NormalValue(BaseModel):
     normal_range: str
     what_it_means: str  # Brief explanation of what this test measures
     # Extraction traceability — added by the new pipeline
+    test_id: Optional[str] = None
     source_page: Optional[int] = None
     extraction_confidence: Optional[float] = None
+    range_source: Optional[str] = None      # "report" | "catalog" (typical range)
+    review_note: Optional[str] = None       # "please compare with your report" hint
+    conversion_note: Optional[str] = None   # unit conversion shown to the patient
 
 
 class Medicine(BaseModel):
@@ -94,6 +104,7 @@ class ResultResponse(BaseModel):
     next_steps: List[str]
     lifestyle_action_plan: Optional[dict] = None
     red_flags: Optional[List[str]] = None
+    extraction_warnings: List[str] = Field(default_factory=list)
     confidence_score: float
     metadata: Metadata
 

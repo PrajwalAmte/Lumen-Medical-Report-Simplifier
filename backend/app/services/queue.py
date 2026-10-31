@@ -1,3 +1,5 @@
+import time
+
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.services.redis_client import get_redis_client
@@ -40,6 +42,9 @@ def pop_job(block_timeout: int = 10):
 
     except Exception as e:
         logger.error(f"Redis pop failed: {e}")
+        # Back off: without this the consumer loop spins at 100% CPU while
+        # Redis is down (the DB poller keeps jobs moving meanwhile).
+        time.sleep(min(block_timeout, 5))
         return None
 
 

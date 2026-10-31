@@ -24,12 +24,12 @@ export const FileUploader: React.FC<FileUploaderProps> = ({
     const maxSizeMb = API_CONFIG.FILE_VALIDATION.MAX_SIZE_MB;
     const maxSizeBytes = maxSizeMb * 1024 * 1024;
 
-    if (!allowedTypes.includes(file.type)) {
-      setError('Only PDF, JPG, and PNG files are allowed');
+    if (!(allowedTypes as readonly string[]).includes(file.type)) {
+      setError('Please choose a PDF, JPG or PNG file. Photos from your phone camera work — screenshots of the report too.');
       return false;
     }
     if (file.size > maxSizeBytes) {
-      setError(`File size must be less than ${maxSizeMb}MB`);
+      setError(`This file is larger than ${maxSizeMb} MB. Try exporting just the result pages, or take a photo instead.`);
       return false;
     }
     setError(null);

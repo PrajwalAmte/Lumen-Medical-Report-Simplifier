@@ -26,4 +26,4 @@ ENV PYTHONPATH=/app
 
 USER appuser
 
-CMD ["python", "-u", "/app/app/workers/processor.py"]
+CMD ["python", "-m", "app.workers.processor"]

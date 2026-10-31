@@ -22,6 +22,9 @@ class PageContent:
     # Set by document_classifier.detect_sections on the extracted text.
     # Values: "ecg", "echo", "radiology", "general".  Empty = lab table / unknown.
     detected_sections: List[str] = field(default_factory=list)
+    # Which extractor produced this page's text — drives per-value confidence.
+    # "digital_text" | "tesseract" | "paddle_table" | "vlm"
+    extraction_tier: str = "digital_text"
 
 
 @dataclass
@@ -38,7 +41,19 @@ class ExtractedValue:
     ref_max: Optional[float]
     source_page: int                # 1-indexed page where value was found
     source_line: str                # exact text line it was extracted from
-    extraction_tier: str            # "digital_text" | "paddle_table" | "vlm"
+    extraction_tier: str            # "digital_text" | "tesseract" | "paddle_table" | "vlm"
+
+    # Where ref_min/ref_max came from: "report" (printed on the document),
+    # "catalog" (typical range filled in by the ontology), or "" (none).
+    ref_source: str = ""
+    # "<" / ">" when the report printed e.g. "CRP < 5" instead of an exact number.
+    value_qualifier: str = ""
+    # Abnormal flag printed by the lab itself ("H" / "L"), if any.
+    report_flag: str = ""
+    # Set by ontology.normalize when the value was converted to the catalog
+    # unit: what the report actually printed (original_unit "" = no unit printed).
+    original_value: Optional[float] = None
+    original_unit: str = ""
 
     # Set by medical_validator.validate() — never pre-set by extractors
     validator_status: str = "pending"  # "pending" | "passed" | "flagged" | "rejected"
@@ -67,3 +82,6 @@ class ExtractionResult:
     medicines: List[ExtractedMedicine] = field(default_factory=list)
     pages: List[PageContent] = field(default_factory=list)
     extraction_tier: str = "digital_text"
+    # "male" | "female" | None — detected from the report header; selects
+    # sex-specific typical ranges when the report doesn't print its own.
+    patient_sex: Optional[str] = None

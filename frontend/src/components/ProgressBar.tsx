@@ -10,7 +10,6 @@ const stageLabels: Record<string, string> = {
   extracting_text: 'Extracting Text (OCR)',
   parsing: 'Parsing Medical Data',
   generating_explanation: 'Generating Explanation (AI)',
-  finalizing: 'Finalizing Results',
   done: 'Completed',
   failed: 'Failed',
 };

@@ -28,6 +28,9 @@ def get_redis_client() -> redis.Redis:
                 _redis_client = redis.Redis.from_url(
                     settings.REDIS_URL,
                     decode_responses=True,
+                    # Fail fast when Redis is down instead of hanging requests.
+                    socket_connect_timeout=3,
+                    health_check_interval=30,
                 )
                 logger.info("Shared Redis client initialised")
     return _redis_client

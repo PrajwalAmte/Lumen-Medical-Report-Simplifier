@@ -173,10 +173,7 @@ A migration is a versioned script that modifies the database schema. Instead of 
 
 Migrations live in `alembic/versions/`. Each file has a `revision` ID and a `down_revision` (the ID of the previous migration), forming a chain. When `init_db()` runs on startup, it calls `alembic upgrade head` programmatically, which applies all unapplied migrations in order.
 
-Lumen has two migrations:
-
-- `0001_initial_schema` — creates the `jobs`, `results`, and `feedback` tables
-- `0002_pgvector_medical_knowledge` — enables the `vector` PostgreSQL extension and creates the `medical_knowledge` table
+Lumen has a single migration, `0001_initial_schema`, which creates the `jobs` and `results` tables, enables the `vector` PostgreSQL extension and creates the `medical_knowledge` table. The earlier chain was squashed into one before the first deployment, since no database needed upgrading; schema changes from now on get a new revision (`0002_…`) on top of it.
 
 ### Key lesson
 

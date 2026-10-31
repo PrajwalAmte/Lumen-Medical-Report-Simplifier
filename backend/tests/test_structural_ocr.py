@@ -262,7 +262,7 @@ class TestOcrRoutingIntegration:
             mock_tesseract.return_value = PageContent(page_num=1, lines=["Plain text"], raw_text="Plain text")
             pages = ocr.extract_pages("scanned_report.pdf")
 
-        mock_tesseract.assert_called_once_with(fake_img, page_num=1)
+        mock_tesseract.assert_called_once_with(fake_img, 1, 300)
         assert pages[0].lines == ["Plain text"]
 
     def test_digital_pdf_page_skips_classifier(self):

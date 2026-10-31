@@ -61,10 +61,13 @@ def test_push_job_redis_error(mock_redis):
     assert result is False
 
 
+@patch('app.services.queue.time.sleep')
 @patch('app.services.queue.get_redis_client')
-def test_pop_job_redis_error(mock_redis):
+def test_pop_job_redis_error(mock_redis, mock_sleep):
     mock_redis.side_effect = Exception("Redis connection failed")
 
     result = pop_job()
 
     assert result is None
+    # Backs off instead of letting the consumer loop spin on a dead Redis.
+    mock_sleep.assert_called_once()

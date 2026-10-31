@@ -12,7 +12,7 @@ Focus: unit conversions that fix input/reporting-format differences.
 import pytest
 
 from app.models.extraction import ExtractedValue, ExtractionResult
-from app.services.ontology import normalize, _apply_unit_conversion, _apply_catalog_ranges, _key
+from app.services.ontology import normalize, _apply_unit_conversion, _apply_catalog_ranges
 from app.services.medical_validator import validate
 
 
@@ -54,7 +54,7 @@ class TestHbA1cConversion:
         normalize(make_result(ev))
         assert ev.unit != "mmol/mol"  # unit changed
         assert abs(ev.value_numeric - 6.0) < 0.2  # ~6.0% (NGSP formula: 42/10.929+2.15)
-        assert "converted" in ev.validator_note.lower()
+        assert (ev.original_value, ev.original_unit) == (42.0, "mmol/mol")
 
     def test_ifcc_53_converts_to_ngsp_7_0(self):
         """53 mmol/mol corresponds to 7.0% NGSP (diabetic threshold)."""
@@ -70,10 +70,10 @@ class TestHbA1cConversion:
         assert ev.value_numeric == original_value
         assert ev.unit == "%"
 
-    def test_conversion_note_appended(self):
+    def test_original_reading_recorded(self):
         ev = make_ev("hba1c", 42.0, "mmol/mol")
         normalize(make_result(ev))
-        assert ev.validator_note  # should not be empty
+        assert ev.original_value == 42.0
 
 
 
@@ -148,7 +148,7 @@ class TestRejectedNotConverted:
         original_value = ev.value_numeric
         normalize(make_result(ev))
         assert ev.value_numeric == original_value  # untouched
-        assert "converted" not in ev.validator_note.lower()
+        assert ev.original_value is None
 
     def test_rejected_value_unit_unchanged(self):
         ev = make_ev("fasting_glucose", 46.7, "mmol/l", validator_status="rejected")
@@ -176,21 +176,6 @@ class TestCatalogRangeBackfill:
 
 
 
-class TestKeyHelper:
-    def test_lowercase(self):
-        assert _key("mmol/L") == "mmol/l"
-
-    def test_greek_mu_to_u(self):
-        assert _key("μmol/L") == "umol/l"
-
-    def test_micro_to_u(self):
-        assert _key("µg/dL") == "ug/dl"
-
-    def test_spaces_removed(self):
-        assert _key("mmol / L") == "mmol/l"
-
-
-
 class TestValidateThenNormalize:
     def test_valid_ifcc_hba1c_passes_and_converts(self):
         """End-to-end: a valid IFCC HbA1c value should pass validation and be converted."""
@@ -211,4 +196,4 @@ class TestValidateThenNormalize:
 
         assert ev.validator_status == "rejected"
         # No "converted" note should appear on a rejected value
-        assert "converted" not in ev.validator_note.lower()
+        assert ev.original_value is None
