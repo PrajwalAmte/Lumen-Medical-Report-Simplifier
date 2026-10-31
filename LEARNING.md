@@ -30,6 +30,12 @@ This document captures every concept, technology, and lesson learned while build
 22. [Ontology Normalizer and Unit Conversion](#22-ontology-normalizer-and-unit-conversion)
 23. [Vision LLM Tier](#23-vision-llm-tier)
 24. [Fine-Tuning OpenBioLLM-8B](#24-fine-tuning-openbio-llm-8b)
+25. [Extraction Accuracy — Reading Real Report Rows](#25-extraction-accuracy--reading-real-report-rows)
+26. [Reconciliation — The Extraction Is the Source of Truth](#26-reconciliation--the-extraction-is-the-source-of-truth)
+27. [Reliability Patterns](#27-reliability-patterns)
+28. [Clean Architecture Refactor — Design Patterns in Practice](#28-clean-architecture-refactor--design-patterns-in-practice)
+29. [Testing Lessons](#29-testing-lessons)
+30. [Takeaways Checklist](#30-takeaways-checklist)
 
 ---
 
@@ -179,6 +185,16 @@ Lumen has a single migration, `0001_initial_schema`, which creates the `jobs` an
 
 Alembic migrations run automatically at startup. This means any mistake in a migration file will break every container restart. Always test migrations against a real database before pushing.
 
+### Squashing migrations before the first deploy
+
+While a project has never been deployed, a chain like `0001 → 0002 → 0003` is just history nobody needs: no database exists that has to be upgraded step by step. Folding them into one `0001` makes the schema readable in a single file. Once *any* real database exists, never rewrite applied migrations — add a new revision instead.
+
+Side effect to remember: a local dev database that already ran the old `0002`/`0003` will fail with `Can't locate revision`. Recreate it (`docker compose down -v` — this deletes local data).
+
+### Checking a migration without a database
+
+`alembic upgrade head --sql` (or `command.upgrade(cfg, "head", sql=True)`) runs in *offline mode* and prints the SQL it would execute. It is a quick way to review the generated DDL — column types, defaults, constraints — before it ever touches Postgres. It does not replace running it against a real database.
+
 ---
 
 ## 6. Redis — Queue and Cache
@@ -195,11 +211,13 @@ This decouples the API from the worker completely. The API does not know or care
 
 ### As a result cache
 
-Once a result is ready, the worker stores the full JSON in Redis with a one-hour TTL (time-to-live). When the frontend polls `/result/{job_id}`, the API checks Redis first. If the result is there, it returns it immediately without touching PostgreSQL. This makes repeated fetches very fast and reduces database load.
+Once a result is ready, the worker stores the full JSON in Redis with a TTL (time-to-live) of `REDIS_RESULT_TTL_SECONDS`, 24 hours by default (see Bug 11). When the frontend polls `/result/{job_id}`, the API checks Redis first. If the result is there, it returns it immediately without touching PostgreSQL. This makes repeated fetches very fast and reduces database load.
 
 ### Fallback DB polling
 
-If Redis goes down or a job ID is somehow lost from the queue, the worker has a database fallback loop. Every N seconds it queries PostgreSQL for any jobs that have been in `queued` status for more than 60 seconds and re-pushes them to the queue. This ensures no job is silently lost.
+If Redis goes down or a job ID is somehow lost from the queue, the worker has a database fallback loop. Every `QUEUED_POLL_INTERVAL_SEC` it queries PostgreSQL for jobs that have been `queued` for more than 15 seconds and runs them directly. This ensures no job is silently lost.
+
+The grace period used to be 60 seconds, because a shorter one risked the same job being run twice (once from Redis, once from the DB poll). Once job claiming became atomic (see section 27), double delivery stopped being dangerous and the grace could drop to 15 seconds — so a Redis outage now costs patients seconds, not a minute.
 
 ---
 
@@ -209,50 +227,26 @@ If Redis goes down or a job ID is somehow lost from the queue, the worker has a 
 
 The worker is a separate process that runs an infinite loop. It picks up job IDs from Redis, processes each job through eight stages, and stores the result.
 
-### The eight stages
+### The stages
 
 Each stage updates the `jobs` table with the current `stage` name and a `progress` percentage (0-100). The frontend polls `/status/{job_id}` to display the progress bar.
 
 ```
-Stage 1 — DOWNLOADING  (10%)
-  Download the file from S3 to a temp directory.
-
-Stage 2 — CLASSIFYING  (20%)
-  Run the document classifier.
-  Produces a DocumentProfile: tier suggestion, page count, scan quality,
-  section types (lab table, ECG, echo, prescription).
-
-Stage 3 — EXTRACTING  (40%)
-  Route to the correct tier based on DocumentProfile:
-    Tier 0 (digital PDF): pdfplumber → line-classifier parser → ExtractionResult
-    Tier 1 (clean scan):  PaddleOCR PPStructure → cell mapper → ExtractionResult
-    Tier 2 (complex):     Vision LLM with section-aware prompts → ExtractionResult
-
-Stage 4 — VALIDATING  (55%)
-  MedicalValidator checks every ExtractedValue:
-    - Hard limits (physiologically impossible values → rejected)
-    - Unit coherence (e.g. potassium cannot be in mg/dL)
-    - Inter-test consistency (e.g. HbA1c < 5.7 with fasting glucose > 126 → flagged)
-  Rejected values go to extraction_artifacts, not to the LLM.
-
-Stage 5 — NORMALIZING  (65%)
-  OntologyNormalizer resolves every test name to a canonical LOINC ID.
-  Converts units to the canonical form (e.g. mmol/L HbA1c → %).
-  Unifies reference ranges: catalog range takes precedence, document-extracted range as fallback.
-
-Stage 6 — RETRIEVING  (75%)
-  RAG: embed validated test names and fetch nearest medical knowledge chunks from pgvector.
-
-Stage 7 — EXPLAINING  (90%)
-  LLM receives ExtractionResult JSON — NOT raw OCR text.
-  Explanation-only prompt: explain what each value means, what could cause it,
-  what action to take. Confidence < 0.6 values are flagged to verify with a doctor.
-
-Stage 8 — FINALIZING  (95%)
-  result_sanitizer fixes any malformed fields.
-  Store in Redis (TTL = settings.REDIS_RESULT_TTL_SECONDS) and PostgreSQL.
-  Mark job as COMPLETED.
+extracting_text  (25%)   worker claims the job atomically, downloads the file,
+                         ocr.extract_pages picks a tier per page:
+                           PDF text layer → PaddleOCR (ruled tables) → Tesseract → Vision LLM
+parsing          (45%)   parser.parse_pages   — test names, values, units, H/L flags, printed ranges
+                         ontology.normalize   — convert value AND printed range to catalog units
+                         medical_validator    — hard limits (in canonical units), unit coherence,
+                                                inter-test consistency; rejected → extraction_artifacts
+generating_      (70%)   RAG retrieval → LLM explanation (never sees raw OCR text)
+explanation              → reconciler: extraction decides values/ranges/abnormal; LLM supplies prose
+done             (100%)  sanitize, store result + mark completed in ONE transaction, cache in Redis
 ```
+
+The code is split along the same lines (section 28): `workers/processor.py` runs the loop and the timeout, `services/pipeline.py` runs the stages and reports progress through a callback, and `services/job_store.py` is the only code that changes a job's state.
+
+> **Order matters:** normalization used to run *after* validation. A glucose of `5.5 mmol/L` was therefore checked against a hard limit written in mg/dL (`10–800`) and rejected as impossible before it was ever converted to `99 mg/dL`. See Bug 16.
 
 ### Why the LLM no longer extracts
 
@@ -260,7 +254,12 @@ In the original design the LLM both extracted values from raw text _and_ explain
 
 ### Dead job recovery (crash resilience)
 
-When the worker starts, it runs a "watchdog" that checks for jobs stuck in `processing` status. If a job has been processing for longer than the configured timeout, it means the previous worker process crashed mid-job. The watchdog re-queues these jobs for a second attempt.
+A "watchdog" checks for jobs stuck in `processing` status. If a job has been processing for longer than `STUCK_JOB_TIMEOUT_MINUTES`, the worker that held it must have crashed, so the watchdog re-queues it.
+
+It originally ran only once, at worker startup. With more than one worker replica, a crash in one replica was never noticed by the others, so it now runs on every DB-poll cycle. Two guards make that safe:
+
+- every job has a hard `JOB_TIMEOUT_SEC` (shorter than the stuck timeout), so a *live* job is never mistaken for a stuck one;
+- every claim increments `jobs.attempts`; a job that has already crashed the worker `MAX_JOB_ATTEMPTS` times is failed with a plain-language message instead of being retried forever (a "poison job").
 
 ---
 
@@ -272,16 +271,18 @@ OCR (Optical Character Recognition) converts images or scanned PDFs into machine
 
 ### Four-tier cascade
 
-Lumen selects the tier based on the `DocumentProfile` from the classifier:
+Lumen selects the tier **per page** (`ocr.extract_pages`), so a hybrid PDF with some digital and some scanned pages gets the right path for each:
 
 **Tier 0 — Native text (digital PDFs)**
 pdfplumber extracts embedded text directly without any image conversion. This is the fastest and most accurate path. Most urban Indian lab reports are digital PDFs and hit this path. The output is a `List[PageContent]` where each page carries its lines separately, preserving structure for the parser.
 
 **Tier 1 — Structural OCR (clean scans with tables)**
-When pdfplumber returns no text, PaddleOCR PPStructure is used. Unlike regular OCR which reads the whole page as a flat string, PPStructure understands the spatial layout. It returns table cells — `<td>HbA1c</td><td>5.9</td><td>%</td><td>4.0-5.6</td>`. Each cell is OCR'd individually, which is dramatically more accurate than reading the full page.
+When a page has no real text layer, it is rasterised and `classify_page` checks for ruled table lines; table pages go to PaddleOCR PPStructure. "No real text layer" means fewer than 80 characters — a scanned page with only a header or watermark in its text layer used to be treated as digital and come back almost empty. Unlike regular OCR which reads the whole page as a flat string, PPStructure understands the spatial layout. It returns table cells — `<td>HbA1c</td><td>5.9</td><td>%</td><td>4.0-5.6</td>`. Each cell is OCR'd individually, which is dramatically more accurate than reading the full page.
 
 **Tier 2 — Tesseract fallback**
-For scanned pages that are not primarily tabular, Tesseract PSM 3 (auto page segmentation) is used at 300 DPI. Binarisation threshold was raised from 140 to 160 to reduce salt-and-pepper noise from laser-printed reports.
+For scanned pages that are not primarily tabular, Tesseract PSM 3 (auto page segmentation) is used, with `preserve_interword_spaces=1` so table columns stay separated.
+
+Photos need preparation that scans don't: apply the EXIF rotation (Bug 19), upscale small images to ~2000 px on the long side, stretch contrast, and pick the black/white threshold **per image** with Otsu's method. The original fixed threshold (raised from 140 to 160 for laser-printed scans) erased text on dim phone photos.
 
 **Tier 3 — Vision LLM (complex/degraded/multi-modal pages)**
 For pages where structural extraction fails or returns sparse output, or for specialised sections (ECG, echocardiography), the page image is sent to a vision-capable LLM. The prompt is section-specific — a lab table page gets a constrained JSON extraction prompt; an ECG page gets a prompt that asks only for printed machine measurements, not waveform interpretation. See section 23.
@@ -585,14 +586,19 @@ ResultPage       -- displays the full explanation across four tabs
 
 ### Polling pattern
 
-The frontend does not use WebSockets or server-sent events. It simply calls the API every 2 seconds with a GET request. This is "short polling" — simple to implement, easy to debug, and acceptable for a process that takes 10-30 seconds.
+The frontend does not use WebSockets or server-sent events. It simply calls the API every 2 seconds with a GET request. This is "short polling" — simple to implement, easy to debug, and acceptable for a process that takes 10-60 seconds.
 
-### Four result tabs
+The polling logic lives in a custom hook, `useJobStatus`, rather than inside the page component. It treats errors in two classes: *transient* (network failure, 429, 5xx — keep polling) and *permanent* (404, 410 — stop and explain). It also has an overall timeout, so a job that is stuck server-side can never leave a spinner running forever. `useResult` does the same for the result fetch.
 
-1. **Summary** — overall summary, urgency level, red flags
-2. **Abnormal Values** — each out-of-range lab result with explanation and lifestyle advice
-3. **Medicines** — each prescribed drug with purpose, mechanism, side effects, generic alternatives
-4. **Next Steps** — doctor questions and action items
+### Five result tabs
+
+1. **Overview** — overall summary, urgency level, red flags
+2. **Abnormal Values** — each out-of-range result with direction (high/low), severity, explanation, lifestyle advice
+3. **Normal Values** — results within range
+4. **Medicines** — each prescribed drug with purpose, mechanism, side effects, generic alternatives
+5. **Action Plan** — next steps and questions for the doctor
+
+Above every tab, an "extraction warnings" banner tells the patient what to double-check (a value that failed validation, a typical range used because the lab's range wasn't readable, a document read from a photo). Individual values carry a "Check" badge only when the validator flagged them or confidence is low — marking every row of a scanned report trains people to ignore the badge.
 
 ### Type safety with TypeScript
 
@@ -626,6 +632,12 @@ Browser specification forbids `Access-Control-Allow-Credentials: true` together 
 
 Rate limiting was initially only on `/upload`. The `/status/` and `/result/` endpoints were unprotected — a client could poll them thousands of times per second. Rate limiting was added to all three routes.
 
+That fix then caused Bug 12: all three routes shared **one** 10-requests/minute counter per IP, and the UI's own status polling (every 2 s) used it up in 20 seconds. Limits are now counted in separate buckets: uploads at `RATE_LIMIT_PER_MINUTE` (10), status/result reads at `RATE_LIMIT_POLL_PER_MINUTE` (120). The limiter also *fails open*: if Redis is unreachable it logs a warning and lets the request through, because an outage of a protective feature should not become an outage of the product.
+
+### No caching of patient data
+
+`/result/` responses were sent with `Cache-Control: public, max-age=3600`. `public` allows any shared cache — a corporate proxy, a CDN — to store a patient's medical results and serve them to someone else. Status and result responses now send `Cache-Control: private, no-store`.
+
 ### Thread-safe singletons
 
 The Redis client and LLM provider factory were module-level globals. In a multi-threaded worker, two threads could both find the global `None` and both create a new instance simultaneously, potentially creating two connections to the same resource. Double-checked locking with `threading.Lock()` ensures only one instance is ever created:
@@ -636,6 +648,8 @@ if _instance is None:
         if _instance is None:   # check again inside the lock
             _instance = create_instance()
 ```
+
+For a factory function with no arguments, `functools.lru_cache(maxsize=1)` gives the same guarantee in one decorator, and `get_provider.cache_clear()` resets it in tests. The LLM provider factory now uses that.
 
 ### Lazy S3 client initialization
 
@@ -710,6 +724,9 @@ if "prescription" in doc_type or doc_type == "rx":
 
 **Lesson**
 Prompt engineering alone is not sufficient for safety-critical constraints. Important invariants (like "prescriptions have no lab values") must also be enforced in code as a hard filter after the LLM responds. Defense in depth: prompt first, code second.
+
+**Update — superseded by the reconciler (section 26)**
+Keyword filters treat symptoms: they catch "1 tablet" but not the next shape of hallucination. The root cause was that the LLM was allowed to decide *which values exist*. The reconciler now rebuilds every abnormal/normal entry from the deterministic extraction, so the LLM cannot introduce a value at all, and both filters above were deleted. Fix the source of truth, not the symptom.
 
 ---
 
@@ -875,6 +892,312 @@ Containers that have a slow startup phase (databases, ML servers) need `start_pe
 
 ---
 
+### Bug 8 — Timing attack on API key comparison
+
+**Symptom**
+No visible symptom. Identified during security review.
+
+**Root Cause**
+The API key check used Python's `!=` operator: `if provided_key != settings.API_KEY`. Python strings are compared byte by byte and return False immediately at the first mismatch. An attacker sending thousands of requests can measure response times to determine, byte by byte, what the correct API key is. This is a timing side-channel attack.
+
+**Fix**
+
+```python
+import hmac
+if not hmac.compare_digest(
+    provided_key.encode("utf-8"),
+    settings.API_KEY.encode("utf-8")
+):
+    raise HTTPException(status_code=401)
+```
+
+`hmac.compare_digest` always compares the full string regardless of where the first mismatch occurs, taking constant time.
+
+**Lesson**
+Secret comparison must always use constant-time comparison. Python's string `==` and `!=` are fast but not timing-safe. `hmac.compare_digest` is in the standard library and has no additional dependencies.
+
+---
+
+### Bug 9 — CORS `allow_credentials=True` with wildcard origin rejected by browsers
+
+**Symptom**
+In certain browser/CORS configurations, API responses were rejected silently. No error appeared in the application, but authenticated cross-origin requests failed.
+
+**Root Cause**
+The CORS middleware was configured with both `allow_origins=["*"]` (wildcard) and `allow_credentials=True` simultaneously. This violates the browser CORS specification: a response with `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Credentials: true` is forbidden by the spec. Browsers drop such responses.
+
+**Fix**
+`allow_credentials=True` is conditional on whether `ALLOWED_ORIGINS` contains a wildcard:
+
+```python
+allow_credentials = "*" not in settings.ALLOWED_ORIGINS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.ALLOWED_ORIGINS,
+    allow_credentials=allow_credentials,
+)
+```
+
+In production where specific origins are listed, credentials work. In development with `["*"]`, credentials are disabled but all requests still succeed.
+
+**Lesson**
+Read the CORS spec. The credential + wildcard combination is a common mistake because both settings appear to "work" in most simple tests, but fail in specific browser security contexts. If you need credentials (cookies, Authorization headers), you must list exact origins.
+
+---
+
+### Bug 10 — Job lifecycle deleting files for active jobs
+
+**Symptom**
+Occasionally, a job in progress would fail with an S3 `NoSuchKey` error mid-processing. The file had been deleted while the worker was still reading it.
+
+**Root Cause**
+The `delete_old_job_files` scheduler function queried for jobs older than N days without filtering by status. It would find jobs in `processing` or `queued` status (e.g. large reports that took longer than expected) and delete their S3 files.
+
+**Fix**
+Added a status filter to the query:
+
+```python
+jobs = db.query(Job).filter(
+    Job.created_at < cutoff,
+    Job.status.in_(["completed", "failed", "expired"])
+).all()
+```
+
+Only terminal-state jobs are eligible for file deletion.
+
+**Lesson**
+Cleanup queries on time alone are dangerous. Time + terminal status is the correct predicate. A job that is still in progress should never be touched by a cleanup scheduler, no matter how old it is.
+
+---
+
+### Bug 11 — Redis result TTL mismatch between setting and code
+
+**Symptom**
+Results disappeared from Redis after 1 hour, but the configured `REDIS_RESULT_TTL_SECONDS` was set to 86400 (24 hours). Users returning to check their result after a few hours found it gone and the API falling back to PostgreSQL.
+
+**Root Cause**
+The worker set the Redis TTL with a hardcoded literal:
+
+```python
+redis_client.setex(cache_key, 3600, json.dumps(result))
+```
+
+The `settings.REDIS_RESULT_TTL_SECONDS` setting existed and was correctly loaded by pydantic, but was never referenced here. The literal `3600` overrode whatever the operator configured.
+
+**Fix**
+
+```python
+redis_client.setex(cache_key, settings.REDIS_RESULT_TTL_SECONDS, json.dumps(result))
+```
+
+**Lesson**
+Constants are only useful if they are actually used. Hardcoded literals inside business logic invalidate configuration settings silently. Any value that an operator might reasonably want to tune (timeouts, TTLs, batch sizes) belongs in settings, and only in settings, with no fallback literal in code.
+
+---
+
+---
+
+### Bug 12 — Every analysis longer than ~20 seconds ended in "Too many requests"
+
+**Symptom**
+Uploads succeeded, the progress bar moved, and then — usually around 20 seconds in — the processing page showed an error. Short documents worked; longer ones almost never did.
+
+**Root Cause**
+`/upload`, `/status` and `/result` all called the same `rate_limit(request)`, which counted against one key per IP: `rate:{ip}`, limit 10/minute. The UI polls `/status` every 2 seconds, so the tenth poll (~20 s) got a `429`. The frontend treated any 4xx as permanent and stopped.
+
+**Fix**
+Separate buckets with separate limits — `rate:upload:{ip}` at 10/min and `rate:status:{ip}` / `rate:result:{ip}` at 120/min — and the frontend now treats `429` as transient.
+
+**Lesson**
+A rate limit has to be sized against your *own* client's traffic first. Write down how often the UI calls each endpoint before choosing a number, and never share one budget between an expensive action (upload) and a cheap, chatty one (status polling).
+
+---
+
+### Bug 13 — The documented `.env.example` crashed the API on startup
+
+**Symptom**
+Copying `.env.example` to `.env` and starting the API failed immediately with `SettingsError: error parsing value for field "CORS_ORIGINS"`.
+
+**Root Cause**
+`CORS_ORIGINS` was declared as `List[str]`. pydantic-settings JSON-decodes environment values for list fields *before* any validator runs, so `CORS_ORIGINS=http://localhost:3000` (not valid JSON) blew up. The `@field_validator(mode="before")` that split on commas never got the chance to run.
+
+**Fix**
+Declare the field as `Union[List[str], str]`. For a union that includes `str`, pydantic-settings allows the JSON decode to fail and passes the raw string to the validator, which splits it. Tested with a plain URL, a comma list, a JSON list and `*`.
+
+**Lesson**
+Test your example config, not just your real one. And know your settings library's parsing order: "complex" field types are decoded from the environment before your validators see them.
+
+---
+
+### Bug 14 — The same job could be processed twice
+
+**Symptom**
+Occasional duplicate LLM calls and duplicate result rows for one job, mostly when the worker was busy.
+
+**Root Cause**
+Two sources hand jobs to the worker: Redis `BRPOP` and the DB poll for jobs "queued for more than 60 s". A busy worker leaves jobs waiting in Redis for over a minute, so the DB poll picks them up too. `process_job` checked `if job.status != "queued": return` and *then* set it to processing — a classic check-then-act race.
+
+**Fix**
+Claim with a single conditional `UPDATE`:
+
+```python
+claimed = db.query(Job).filter(Job.id == job_id, Job.status == "queued") \
+            .update({Job.status: "processing", Job.attempts: Job.attempts + 1})
+db.commit()
+if claimed != 1:
+    return  # someone else got it
+```
+
+The database guarantees only one caller's update matches. `results.job_id` is also `UNIQUE` now, as a second line of defence.
+
+**Lesson**
+"Read, check, then write" is never safe with more than one consumer. Make the check part of the write (a conditional UPDATE, a unique constraint, `SELECT … FOR UPDATE SKIP LOCKED`) and let the database arbitrate.
+
+---
+
+### Bug 15 — A Redis outage took down status pages and pinned a CPU core
+
+**Symptom**
+With Redis stopped: every `/status` and `/result` request returned 500, and the worker process sat at 100% CPU.
+
+**Root Cause**
+- The rate limiter called Redis with no error handling, so the exception became a 500.
+- `pop_job()` caught the connection error and returned `None` instantly; the consumer loop called it again immediately — a busy loop.
+
+**Fix**
+The rate limiter fails open (logs and allows). `pop_job()` sleeps a few seconds after an error. The Redis client got `socket_connect_timeout=3` so calls fail fast instead of hanging. The DB poll keeps jobs moving meanwhile.
+
+**Lesson**
+For every dependency, decide what the system does when it is down — and test it by actually stopping it. A "retry" path that returns immediately is a busy loop.
+
+---
+
+### Bug 16 — SI-unit results rejected as "physiologically impossible"
+
+**Symptom**
+Reports from labs using SI units lost their glucose, haemoglobin and creatinine values entirely. `Fasting Glucose 5.5 mmol/L` appeared in the "isn't a realistic reading" list.
+
+**Root Cause**
+The pipeline ran `validate → normalize`. Hard limits are written in canonical units (glucose `10–800 mg/dL`), so `5.5` was rejected before the normalizer could convert it to `99 mg/dL`. The parser's candidate scoring made the same mistake earlier still. A second bug hid behind the first: when a value *was* converted, its printed reference range was not, so `99 mg/dL` was compared with `3.9–5.6`.
+
+**Fix**
+Order is now `parse → normalize → validate`; the parser scores candidates on the converted value; the printed range is converted with the same function as the value.
+
+**Lesson**
+Every rule written in a unit is only valid after values are in that unit. When a pipeline has a "convert" step, everything that compares numbers belongs after it — and a value and its range must always travel together.
+
+---
+
+### Bug 17 — CBC counts written in scientific notation were silently dropped
+
+**Symptom**
+`Total WBC Count 7.5 x10^3/uL` and `RBC 4.5 x10^6/uL` never appeared in results.
+
+**Root Cause**
+The formula detector — meant to skip lines like `eAG = 28.7 x HbA1c - 46.7` — matched `\d\s*x\s*\d`, so `7.5 x 10` looked like multiplication. The line was classified as a formula and its value scored below zero.
+
+**Fix**
+Mask scientific-notation multipliers (`x10^3`, `10*3`, `x10³`) before formula detection, and read them as part of the unit (`x10^3/uL`), which the unit converter then scales.
+
+**Lesson**
+A heuristic that is right for one example (the eAG formula) needs negative tests too: collect the legitimate lines that look similar and make sure they survive.
+
+---
+
+### Bug 18 — "HDL Cholesterol 45" read as Total Cholesterol = 45
+
+**Symptom**
+Lipid panels sometimes showed Total Cholesterol equal to the HDL value.
+
+**Root Cause**
+Total Cholesterol has the alias `cholesterol`. Each test's regex was matched independently, so `Cholesterol 45` inside `HDL Cholesterol 45` was a valid hit for Total Cholesterol. Whichever row appeared first won the tie.
+
+**Fix**
+Collect every alias hit on the line, then keep the longest non-overlapping ones: `HDL Cholesterol` claims the span, and the shorter `Cholesterol` inside it is discarded. The same rule stops `Mean Corpuscular Hemoglobin` from producing a Hemoglobin value.
+
+**Lesson**
+When several patterns can match the same text, resolve the overlaps explicitly. "Longest match wins" is the same rule tokenizers and lexers use, for the same reason.
+
+---
+
+### Bug 19 — Phone photos produced zero values
+
+**Symptom**
+Clear, well-lit phone photos of reports returned no test results at all; the OCR text was gibberish.
+
+**Root Cause**
+Phones store rotation in EXIF metadata rather than rotating the pixels. `Image.open()` ignores EXIF, so portrait photos were OCR'd sideways. A fixed binarisation threshold (160) also suited laser-printed scans but not dim photos.
+
+**Fix**
+`ImageOps.exif_transpose()` on open, upscale small images to ~2000 px on the long side, and choose the black/white threshold per image (Otsu's method). On the test photo: 0 values before, 11/11 after.
+
+**Lesson**
+Test with the input users actually send. Every test fixture was a clean PDF; most real uploads are phone photos.
+
+---
+
+### Bug 20 — The LLM could change values and invent tests
+
+**Symptom**
+No visible error — which is the problem. A test the parser read as `10.8` could appear as `11` in the result, a low value could be filed under "normal", and a test that was never on the report could appear with a confident explanation.
+
+**Root Cause**
+The architecture said "the LLM only explains", but the final `abnormal_values` / `normal_values` lists were taken straight from the LLM's JSON. Nothing checked them against what was extracted.
+
+**Fix**
+The reconciler (section 26) rebuilds both lists from the extraction. The LLM's text is kept only for tests it matched, and only when it agreed on normal/abnormal; unmatched LLM entries are dropped and logged.
+
+**Lesson**
+Saying "the model only explains" in a prompt is a request, not a guarantee. If you want the deterministic layer to be the source of truth, enforce it in code *after* the model responds.
+
+---
+
+### Bug 21 — Test settings were silently ignored for months
+
+**Symptom**
+Nothing visible; `asyncio_mode = auto` and the other options simply had no effect.
+
+**Root Cause**
+`pytest.ini` began with `[tool:pytest]`. That header belongs in `setup.cfg`; in `pytest.ini` the section must be `[pytest]`. pytest found no section it recognised and used defaults — without a warning.
+
+**Fix**
+`[pytest]`.
+
+**Lesson**
+Config that fails silently is the worst kind. When you add a setting, check that it actually changes behaviour once.
+
+---
+
+### Bug 22 — The worker died when it started before the API
+
+**Symptom**
+In a fresh environment the worker exited at startup with `no such table: jobs`.
+
+**Root Cause**
+Migrations run in the API's startup. The worker's startup crash-recovery queried `jobs` immediately and, if the API had not migrated yet, the exception killed the worker. (An earlier version ran migrations as a side effect of *importing* `app.main`, which hid the ordering problem in some setups and caused others.)
+
+**Fix**
+Migrations run in the FastAPI `lifespan`, never at import. The worker's startup recovery is wrapped in a `try/except`; the DB-poll loop retries it every cycle.
+
+**Lesson**
+Containers start in any order. Each process must tolerate its dependencies being "not ready yet", and importing a module should never touch a database.
+
+---
+
+### Bug 23 — `11,800 H /cumm` read with unit `"H /cumm"`
+
+**Symptom**
+On digital PDFs, flagged counts showed units like `H /cumm` and were not converted.
+
+**Root Cause**
+pdfplumber collapses column gaps to a single space. The unit pattern allowed `token /token`, so the lab flag `H` and the unit `/cumm` were read as one unit. Scanned documents (wider gaps) were unaffected, which is why it slipped through.
+
+**Fix**
+Before reading a unit, check whether the token is a lone flag (`H`, `L`, `High`, `Low`) followed by whitespace, and consume it as the flag.
+
+**Lesson**
+The same table can reach the parser with different whitespace depending on how it was extracted. Include both "wide" and "collapsed" spacing in your test fixtures.
+
 ---
 
 ## 18. Hybrid Extraction Architecture
@@ -919,7 +1242,9 @@ class ExtractedValue:
 
 ### What it does
 
-The document classifier runs immediately after the file is downloaded. It produces a `DocumentProfile` that drives all downstream decisions: which extraction tier to use, what sections the document contains, how much to trust OCR output.
+> **Note:** this section describes the original design. The implemented classifier is simpler and works per page: `classify_page(img)` (ruled-line table detection → PaddleOCR or Tesseract), `detect_sections(text)` (ECG/echo/radiology keywords) and `needs_vision_tier(page)` (output too sparse to trust). No `DocumentProfile` object exists in the code. Keeping design notes next to what was actually built is a useful reminder of where plans and reality diverged.
+
+The document classifier was designed to run immediately after the file is downloaded and produce a `DocumentProfile` that drives all downstream decisions: which extraction tier to use, what sections the document contains, how much to trust OCR output.
 
 ```python
 @dataclass
@@ -1021,6 +1346,8 @@ if hba1c.value < 5.7 and fasting_glucose.value > 126:
     flag("HbA1c normal range but fasting glucose diabetic — review extraction")
 ```
 
+Hard limits are written in the catalog's canonical unit, so they are only meaningful *after* unit conversion. The validator therefore runs after the ontology normalizer (section 7, Bug 16).
+
 ### What happens to rejected values
 
 The user sees a note like "One value (Potassium: 22 mEq/L) was detected but failed physiological validation. Check the original report." This is far better than passing an impossible value to the LLM which then generates a confident but wrong explanation.
@@ -1042,7 +1369,7 @@ The ontology normalizer maps every known name variant to a canonical ID derived 
 "Serum Creatinine" | "Creatinine" | "Cr"  → "creatinine"
 ```
 
-The `synonyms.json` catalog contains 1,468 mappings. Resolution uses: exact match → alias match → fuzzy match (Levenshtein distance below threshold). The resolution confidence enters the per-value confidence score.
+The `synonyms.json` catalog contains 1,468 mappings (tests and medicine brand names). The parser compiles every catalog alias, every synonym that points at a test, and a list of common Indian report spellings ("Glucose Fasting", "Total Leucocyte Count") into word-boundary regexes. There is no fuzzy matching — a false match on a medical report is worse than a miss, because a miss is visible and a wrong match is not. OCR digit/letter confusions are handled explicitly instead (`HbA1c` also matches `HbAlc`).
 
 ### Unit conversion
 
@@ -1066,9 +1393,14 @@ The original value and unit are preserved in `raw_value`. The converted value go
 
 ### Reference range unification
 
-The catalog has curated reference ranges. The document also contains a printed reference range. The normalizer uses the catalog range as the authoritative source and the document range as a cross-check. If they differ by more than a configurable percentage, the discrepancy is noted in the result metadata.
+The lab's printed range wins; the catalog range is only a fallback. Labs calibrate their ranges to their own analysers and methods, so the printed range is the one the result should be judged against.
 
-**Lesson**: Normalization has to happen before the LLM sees anything. An LLM that receives `HbA1c 47 mmol/mol` (IFCC units, Nordic pathology format) will not reliably convert this to `6.5%` \u2014 it may convert it, may leave it, or may hallucinate an incorrect conversion. Code-based unit conversion is exact, testable, and free.
+- The printed range is converted with the **same** function as the value. Converting `5.5 mmol/L` to `99 mg/dL` but leaving the printed range at `3.9 – 5.6` made every SI-unit glucose look wildly abnormal.
+- One-sided printed ranges (`< 200`, `> 40`) are kept one-sided rather than "completed" with catalog numbers — otherwise an HDL of 70 against a catalog max of 60 is flagged high, when high HDL is good.
+- When no range is printed, the catalog range is used, sex-specific when the header says "Age/Sex: 45 Y / F". It is marked `range_source = "catalog"` so the UI says "Typical range" instead of pretending it came from the lab.
+- Cell counts are a unit problem of their own: `2.5 lakh/cumm`, `250 x10^3/µL`, `2,50,000 /cumm` and `250 x10^9/L` are the same platelet count. `units.count_unit_factor` reduces each to cells per µL before converting to the catalog unit.
+
+**Lesson**: Normalization has to happen before the LLM sees anything. An LLM that receives `HbA1c 47 mmol/mol` (IFCC units, Nordic pathology format) will not reliably convert this to `6.5%` — it may convert it, may leave it, or may hallucinate an incorrect conversion. Code-based unit conversion is exact, testable, and free.
 
 ---
 
@@ -1211,108 +1543,205 @@ The Groq free tier has a 500K token/day limit. The synthetic collector tracks th
 
 **Lesson**: Fine-tuning is not a silver bullet. It improves explanation quality and cultural relevance, but it does not fix extraction errors — that is the validator's job. A fine-tuned model that receives bad input will produce wrong explanations confidently. The extraction → validation → explanation separation must be maintained even if you swap in a fine-tuned model for the explanation step.
 
----
-
-### Bug 8 — Timing attack on API key comparison
-
-**Symptom**
-No visible symptom. Identified during security review.
-
-**Root Cause**
-The API key check used Python's `!=` operator: `if provided_key != settings.API_KEY`. Python strings are compared byte by byte and return False immediately at the first mismatch. An attacker sending thousands of requests can measure response times to determine, byte by byte, what the correct API key is. This is a timing side-channel attack.
-
-**Fix**
-
-```python
-import hmac
-if not hmac.compare_digest(
-    provided_key.encode("utf-8"),
-    settings.API_KEY.encode("utf-8")
-):
-    raise HTTPException(status_code=401)
-```
-
-`hmac.compare_digest` always compares the full string regardless of where the first mismatch occurs, taking constant time.
-
-**Lesson**
-Secret comparison must always use constant-time comparison. Python's string `==` and `!=` are fast but not timing-safe. `hmac.compare_digest` is in the standard library and has no additional dependencies.
 
 ---
 
-### Bug 9 — CORS `allow_credentials=True` with wildcard origin rejected by browsers
+## 25. Extraction Accuracy — Reading Real Report Rows
 
-**Symptom**
-In certain browser/CORS configurations, API responses were rejected silently. No error appeared in the application, but authenticated cross-origin requests failed.
+### Simple explanation
 
-**Root Cause**
-The CORS middleware was configured with both `allow_origins=["*"]` (wildcard) and `allow_credentials=True` simultaneously. This violates the browser CORS specification: a response with `Access-Control-Allow-Origin: *` and `Access-Control-Allow-Credentials: true` is forbidden by the spec. Browsers drop such responses.
+The parser turns lines of text into `(test, value, unit, range)`. The first version assumed every row looks like `Hemoglobin: 13.5 g/dL`. Real Indian lab reports print the same row in dozens of shapes, and an audit with ten common shapes found that **nine** were dropped or misread.
 
-**Fix**
-`allow_credentials=True` is conditional on whether `ALLOWED_ORIGINS` contains a wildcard:
-
-```python
-allow_credentials = "*" not in settings.ALLOWED_ORIGINS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.ALLOWED_ORIGINS,
-    allow_credentials=allow_credentials,
-)
+```
+Hemoglobin (Hb)        13.5   g/dL    13.0 - 17.0      ← abbreviation in brackets
+TSH (Ultrasensitive) CLIA  5.8  uIU/mL  0.27 - 4.2     ← method column
+Haemoglobin            10.8  L  g/dL   12.0 - 15.5     ← lab's own flag
+Total WBC Count        7.5   x10^3/uL  4.0 - 11.0      ← scientific notation
+CRP                    < 5   mg/L     0 - 6            ← qualifier
+Platelet Count         2,50,000 /cumm                  ← Indian digit grouping
+HDL Cholesterol 45 mg/dL   Total Cholesterol 190 mg/dL ← two tests, one line
 ```
 
-In production where specific origins are listed, credentials work. In development with `["*"]`, credentials are disabled but all requests still succeed.
+### How a line is read now
 
-**Lesson**
-Read the CORS spec. The credential + wildcard combination is a common mistake because both settings appear to "work" in most simple tests, but fail in specific browser security contexts. If you need credentials (cookies, Authorization headers), you must list exact origins.
+1. **Classify the line** (`parser/lines.py`) — result row, formula, range note, prescription line. Scientific notation is masked first so `7.5 x 10^3` is not mistaken for multiplication.
+2. **Find test names** (`parser/aliases.py`) — every alias, synonym and common local spelling is matched; overlaps are resolved longest-first.
+3. **Read what follows each name** (`parser/reader.py`), up to the next name on the line: skip brackets, up to three method words and H/L flags; then read `qualifier → number → multiplier → unit → flag → printed range`.
+4. **Score candidates** (`parser/scoring.py`) — when a test appears more than once, prefer the reading with the catalog unit, a printed range, a plausible value (after unit conversion) and a normal result line.
+
+### Guarding short aliases
+
+Aliases of one to three letters (`K`, `Na`, `mg`, `Hb`) are everywhere in ordinary text. They only count at the start of a row or when followed by a delimiter, and they may not have words between them and the value. Without that, `Tab Metformin 500 mg 2 tabs` becomes *magnesium = 2*.
+
+### Designing for OCR mistakes
+
+OCR confuses specific characters predictably: `1↔l↔I`, `0↔O`, a lost ascender turns `d` into `a`. Two targeted repairs handle most of it:
+
+- name patterns accept `[1lI]` / `[0O]` next to letters (`HbAlc` → HbA1c);
+- an unknown unit is corrected only if **exactly one** known unit is one substituted character away (`g/aL` → `g/dL`). `mg/l` is itself valid and is never "corrected" to `mg/dL` — a repair that can change meaning must be unambiguous.
+
+### Patient context matters
+
+Reference ranges differ by sex (haemoglobin: men 13–17, women 12–15.5 g/dL). The original fallback always used the male range, so a healthy woman with Hb 12.5 was flagged. The parser now reads `Age/Sex: 45 Y / F` from the header and uses the sex-specific typical range when the lab didn't print one.
+
+**Lesson**: Build a corpus of real row shapes *before* writing the parser, and keep it as a test file (`tests/test_extraction_accuracy.py`). Every bug report becomes one more line in that corpus.
 
 ---
 
-### Bug 10 — Job lifecycle deleting files for active jobs
+## 26. Reconciliation — The Extraction Is the Source of Truth
 
-**Symptom**
-Occasionally, a job in progress would fail with an S3 `NoSuchKey` error mid-processing. The file had been deleted while the worker was still reading it.
+### Simple explanation
 
-**Root Cause**
-The `delete_old_job_files` scheduler function queried for jobs older than N days without filtering by status. It would find jobs in `processing` or `queued` status (e.g. large reports that took longer than expected) and delete their S3 files.
+The LLM is good at explaining and bad at copying numbers. The reconciler runs after the LLM and rebuilds the patient-facing result from what was actually read off the document. The LLM only gets to supply words.
 
-**Fix**
-Added a status filter to the query:
+### What the reconciler decides
 
-```python
-jobs = db.query(Job).filter(
-    Job.created_at < cutoff,
-    Job.status.in_(["completed", "failed", "expired"])
-).all()
-```
+| Field | Comes from |
+|---|---|
+| Which tests exist | Extraction only — LLM entries with no matching test are dropped and logged |
+| Value, unit, range | Extraction, formatted in code |
+| Normal vs abnormal, high vs low | `compute_status` in code; the lab's printed H/L flag wins |
+| Severity | Distance outside the range, in code; never "critical" (that needs lab panic values) |
+| Explanation, causes, questions | LLM, *if* it matched the test and agreed on normal/abnormal; catalog text otherwise |
+| Medicines | Only those extracted; LLM text attached when the names match |
+| Confidence score | Extraction confidence, not the LLM's self-report |
 
-Only terminal-state jobs are eligible for file deletion.
+### Matching LLM entries back to tests
 
-**Lesson**
-Cleanup queries on time alone are dangerous. Time + terminal status is the correct predicate. A job that is still in progress should never be touched by a cleanup scheduler, no matter how old it is.
+The prompt asks the LLM to echo each test's `test_id`. Matching tries that first, then the display name and aliases, then a loose containment match (`Serum Creatinine` ↔ `creatinine`). An LLM entry that matched but filed a low value under "normal" has its prose discarded — the text describes the wrong situation.
+
+### Telling the patient what to double-check
+
+The reconciler also writes plain-language `extraction_warnings`: a value that failed validation ("we found Hemoglobin: 135 on page 2, but it isn't a realistic reading"), typical ranges used because the lab's range wasn't readable, a document read from an image, or AI explanations being unavailable.
+
+### When the LLM is down
+
+The fallback used to compute its own abnormal list with slightly different rules, so the summary could say "6 values are outside the range" while 9 were listed. Now the fallback is just an empty skeleton with a `_fallback` flag; the reconciler fills every test from the catalog and writes the summary from the reconciled values. **One code path decides what is abnormal.**
+
+**Lesson**: "Generate, then verify against ground truth" beats "instruct the model to be careful". Treat model output as a proposal, and put the verification in code you can unit-test.
 
 ---
 
-### Bug 11 — Redis result TTL mismatch between setting and code
+## 27. Reliability Patterns
 
-**Symptom**
-Results disappeared from Redis after 1 hour, but the configured `REDIS_RESULT_TTL_SECONDS` was set to 86400 (24 hours). Users returning to check their result after a few hours found it gone and the API falling back to PostgreSQL.
+| Problem | Pattern used | Where |
+|---|---|---|
+| Same job delivered twice | Atomic claim via conditional `UPDATE … WHERE status='queued'` | `JobStore.claim` |
+| Job hangs forever | `asyncio.wait_for(…, JOB_TIMEOUT_SEC)` | `workers/processor.py` |
+| Job crashes the worker on every retry | `attempts` counter + `MAX_JOB_ATTEMPTS` (poison-job cap) | `JobStore.requeue_stuck` |
+| Worker replica dies mid-job | Watchdog on every poll cycle, not just startup | `recover_stuck_jobs` |
+| Completed job without a result | Result row and "completed" status in one transaction | `JobStore.complete` |
+| Redis down | DB poll keeps jobs moving; rate limiter fails open; cache misses fall back to Postgres | `processor`, `rate_limiter`, `cache` |
+| Tight retry loop on errors | Back off after a failed `BRPOP` | `queue.pop_job` |
+| Background tasks garbage-collected | Keep strong references in a set; discard on completion | `processor._running` |
+| Dependency not ready at startup | Startup step wrapped in try/except; periodic loop retries | `run_worker_async` |
+| Unclear failures for patients | `UserFacingError` + one module of patient-facing messages | `core/errors.py` |
 
-**Root Cause**
-The worker set the Redis TTL with a hardcoded literal:
+### Errors the patient can act on
 
-```python
-redis_client.setex(cache_key, 3600, json.dumps(result))
+A failed job used to show `Processing failed` — or worse, `KeyError: 'value'`. Now there are two kinds of failure:
+
+- `UserFacingError` — something the patient can fix (locked PDF, damaged file, unreadable photo, too many pages, no text found). Its message is shown as-is.
+- Anything else — logged with the full stack trace, shown to the patient as a generic "please try again".
+
+All messages live in `core/errors.py`, so wording is consistent and reviewable in one place.
+
+### Make the "safety net" safe to tighten
+
+The DB-poll grace period could only drop from 60 s to 15 s after claiming became atomic, and the watchdog could only run on every cycle after jobs got a hard timeout. Reliability features often depend on each other — add the guard first, then tighten the timing.
+
+**Lesson**: For each external dependency, write down what happens when it is slow, down, or returns twice — then test by actually stopping it. The end-to-end run with Redis stopped and the LLM pointed at a dead address found three bugs no unit test had.
+
+---
+
+## 28. Clean Architecture Refactor — Design Patterns in Practice
+
+### Splitting a god module
+
+`workers/processor.py` had grown to 500 lines doing four jobs: the worker loop, database state changes, the analysis stages, and building the LLM payload. It became:
+
+```
+workers/processor.py     worker loop, timeout, recovery         (how jobs run)
+services/job_store.py    every Job state transition             (Repository)
+services/pipeline.py     extract → … → reconcile, no DB at all  (what analysis does)
 ```
 
-The `settings.REDIS_RESULT_TTL_SECONDS` setting existed and was correctly loaded by pydantic, but was never referenced here. The literal `3600` overrode whatever the operator configured.
+`pipeline.analyse_document(path, on_stage=…)` reports progress through a callback (a simple **Observer**). The pipeline doesn't know progress is written to Postgres; a test can pass a lambda that records stages instead.
 
-**Fix**
+The 800-line `parser.py` became a package with one module per concern (`lines`, `aliases`, `reader`, `scoring`, `medicines`, `patient`), while `from app.services.parser import parse_pages` still works.
 
-```python
-redis_client.setex(cache_key, settings.REDIS_RESULT_TTL_SECONDS, json.dumps(result))
-```
+### Patterns used and why
 
-**Lesson**
-Constants are only useful if they are actually used. Hardcoded literals inside business logic invalidate configuration settings silently. Any value that an operator might reasonably want to tune (timeouts, TTLs, batch sizes) belongs in settings, and only in settings, with no fallback literal in code.
+| Pattern | Where | What it bought |
+|---|---|---|
+| **Repository** | `JobStore` | One place for state transitions; atomic claim and transactions are not scattered across the worker |
+| **Template Method** | `LLMProvider.generate` → `_complete` | Groq and OpenAI were near-duplicate files; each provider now implements only its transport |
+| **Factory + singleton** | `get_provider()` with `lru_cache` | Provider chosen by config, created once, resettable in tests |
+| **Observer / callback** | `on_stage` | Pipeline decoupled from persistence |
+| **Dependency injection** | FastAPI `Depends(get_job)` | The 404/410 job lookup written once, shared by status and result |
+| **Single source of truth** | `units.py`, `core/errors.py`, `catalog.py` | Unit normalisation had three copies with subtle differences; now one |
+| **Custom hooks** (React) | `useJobStatus`, `useResult` | Polling/retry logic out of page components; pages only render |
+| **Data-driven UI** | `TABS` array, `InfoList`, urgency style map | 13 copies of the same bullet-list markup became one component |
+
+### Smaller practices that added up
+
+- **No side effects at import.** Importing `app.main` used to run database migrations. Now they run in the FastAPI `lifespan`.
+- **Structured data over string parsing.** The reconciler used to regex `"Unit converted: 5.5 mmol/L → …"` out of a note. Now `ExtractedValue` has `original_value` / `original_unit` fields.
+- **Explicit types over marker keys.** A `_from_abnormal_list` key injected into dicts became a small frozen dataclass.
+- **Validate config in the model.** Module-level `if …: raise` checks became a pydantic `model_validator`, including a new rule that `JOB_TIMEOUT_SEC` must be shorter than the stuck-job timeout.
+- **Delete dead code.** Legacy wrappers kept "for backward compatibility" had no callers except tests. Unused settings, an empty barrel file, a no-op schema validator: all gone. The codebase ended ~1,470 lines smaller with more features.
+- **Every package has `__init__.py`** — implicit namespace packages work, but they make tooling and imports less predictable.
+
+**Lesson**: Refactor toward boundaries you can test in isolation. The best sign the split was right: the worker tests now patch three functions in `pipeline` instead of six in the worker, and the pipeline can be exercised without a database.
+
+---
+
+## 29. Testing Lessons
+
+- **A test suite that can't run protects nothing.** `test_api.py` couldn't even be collected (SQLite rejected Postgres pool arguments), and nobody noticed because the other files passed. Run the *whole* suite and read the summary line, not just "no red".
+- **Reproduce before fixing.** Each accuracy fix started as a failing line in a scratch script (9/10 failing), then became a parametrised test. The fix is done when the line passes and stays in the suite.
+- **Realistic fixtures beat synthetic ones.** One full report page — header, address, footer, notes, a formula line — found false positives that single-line tests never would. The full-page test asserts the *exact* set of extracted tests: no misses *and* no extras.
+- **Test the negative space.** For every pattern that should match, add a look-alike that must not (`22K cells` is not potassium; `500 mg` is not magnesium; a date is not a value).
+- **Mock at boundaries, not internals.** Tests that patched private helpers broke on every refactor. Tests that patch I/O (`download_file`, `extract_pages`, the LLM call) survived the whole restructure.
+- **End-to-end catches what units can't.** A local harness (SQLite, local storage, Redis stopped, LLM unreachable, real Tesseract on a generated EXIF-rotated photo) found the CORS crash, the startup-order crash and the `H /cumm` unit bug.
+- **Generate test documents in code.** The digital PDF (matplotlib text layer) and the rotated photo (Pillow + EXIF orientation tag) were generated by a script, so they are reproducible. Getting the EXIF tag itself wrong (8 vs 6) was a reminder to verify the fixture before trusting a failure.
+
+---
+
+## 30. Takeaways Checklist
+
+A quick list to re-read before the next project.
+
+**Accuracy**
+- [ ] Collect real input samples (photos, not just clean PDFs) before designing the parser
+- [ ] Convert units before any check that compares numbers; convert ranges with values
+- [ ] Prefer the source's own reference/flag (the lab's range, the lab's H/L) over generic defaults
+- [ ] Resolve overlapping matches explicitly (longest wins)
+- [ ] Make OCR repairs only when unambiguous
+
+**LLMs**
+- [ ] The model proposes, code verifies — reconcile output against ground truth
+- [ ] Ask the model to echo IDs so its output can be matched back
+- [ ] Have one deterministic code path decide facts, including in fallback mode
+
+**Reliability**
+- [ ] Claim work atomically; never check-then-act across consumers
+- [ ] Every job has a timeout and a retry cap
+- [ ] Decide and test behaviour when each dependency is down
+- [ ] Size rate limits against your own client's traffic
+- [ ] Patient-facing errors are actionable and never leak internals
+
+**Code health**
+- [ ] No side effects at import time
+- [ ] One source of truth per concept (units, messages, catalog)
+- [ ] Pass structured data, not strings to be parsed later
+- [ ] Delete dead code instead of keeping "compat" wrappers
+- [ ] Squash migrations only before the first deploy
+
+**Security & privacy**
+- [ ] `Cache-Control: private, no-store` on personal data
+- [ ] Constant-time comparison for secrets
+- [ ] Don't promise what the product can't guarantee ("doctor-approved")
 
 ---
 
