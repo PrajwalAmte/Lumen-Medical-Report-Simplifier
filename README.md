@@ -245,6 +245,53 @@ docker compose up -d
 
 All five containers start automatically. The API is available at `http://localhost:8000`, the UI at `http://localhost:3000`.
 
+## Use Lumen from an AI agent (MCP)
+
+Lumen also runs as a local [MCP](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop, Cursor or any MCP host can read lab reports with Lumen's deterministic pipeline (OCR → parse → unit normalization → validation → reconciliation). The host's own model writes the explanation; Lumen supplies values it can trust.
+
+| Tool | What it does |
+|---|---|
+| `analyze_report_file(path)` | Reads a local PDF/JPG/PNG and returns every test with value, unit, range, high/low, severity, medicines, and what to double-check |
+| `analyze_report_text(text)` | Same, for report text the user pasted |
+| `lookup_test(name)` | Reference data for one test: unit, typical ranges (male/female), meaning, common causes |
+| `list_supported_tests(category?)` | The tests Lumen recognises, by category |
+
+There is also an `explain_report` prompt.
+
+**Privacy:** the server runs entirely on your machine. It makes no LLM call, needs no API keys, and keeps the cloud vision tier off unless you set `LUMEN_MCP_ALLOW_VISION=true`. Your agent's model provider still sees the results the agent reads.
+
+### Setup
+
+```bash
+brew install tesseract poppler          # Linux: apt install tesseract-ocr poppler-utils
+cd backend
+uv venv .venv && uv pip install --python .venv/bin/python -r requirements-mcp.txt
+```
+
+**Claude Code** (run from `backend/`):
+
+```bash
+claude mcp add lumen -e PYTHONPATH="$PWD" -- "$PWD/.venv/bin/python" -m lumen_mcp
+```
+
+**Claude Desktop / Cursor** (`claude_desktop_config.json` or `.cursor/mcp.json`; use absolute paths):
+
+```json
+{
+  "mcpServers": {
+    "lumen": {
+      "command": "/absolute/path/to/Lumen/backend/.venv/bin/python",
+      "args": ["-m", "lumen_mcp"],
+      "env": { "PYTHONPATH": "/absolute/path/to/Lumen/backend" }
+    }
+  }
+}
+```
+
+Then ask your agent: *"Explain my blood report at ~/Downloads/report.pdf"*.
+
+The server code is in [backend/lumen_mcp/server.py](backend/lumen_mcp/server.py); it shares [app/services/facts.py](backend/app/services/facts.py) with the web pipeline.
+
 ## Navigating the codebase
 
 1. **API contract** — start at [backend/app/api/routes](backend/app/api/routes) for request/response shapes

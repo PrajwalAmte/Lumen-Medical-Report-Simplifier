@@ -103,6 +103,16 @@ def test_flag_between_value_and_unit_with_single_spaces():
     assert (v.ref_min, v.ref_max) == (4000, 11000)
 
 
+def test_ocr_space_after_thousands_comma():
+    v = _get(_run("Total Leucocyte Count 11, 800 /cumm 4000 - 11000"), "wbc_count")
+    assert v.value_numeric == 11800
+
+
+def test_comma_list_is_not_merged_into_one_number():
+    r = _run("Sodium 140, Potassium 4.5 mEq/L")
+    assert _get(r, "sodium").value_numeric == 140
+
+
 def test_report_flags_captured():
     r = _run("Haemoglobin  10.8  L  g/dL  12.0 - 15.5\nTotal Leucocyte Count  11,800  H  /cumm  4000 - 11000")
     assert _get(r, "hemoglobin").report_flag == "L"

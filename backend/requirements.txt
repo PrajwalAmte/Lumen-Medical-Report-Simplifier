@@ -6,7 +6,7 @@ pydantic>=2.6.0
 pydantic-settings>=2.2.0
 redis==5.0.1
 boto3==1.34.34
-pytesseract==0.3.10
+pytesseract>=0.3.13
 Pillow>=11.0.0
 pdf2image==1.17.0
 pdfplumber==0.10.3

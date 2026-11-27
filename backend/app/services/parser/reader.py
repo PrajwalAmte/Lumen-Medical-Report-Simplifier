@@ -46,7 +46,9 @@ _TRAILING_FLAG_RE = re.compile(r"\s*[*(]?\s*(high|low|h|l|[↑↓])\s*\)?(?![\w]
 _WORD_RE = re.compile(r"[A-Za-zµμ][A-Za-z0-9µμ.\-/%]*")
 _NUMBER_RE = re.compile(
     r"(?P<qual>[<>≤≥]\s*=?)?\s*"
-    r"(?P<num>\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
+    # Grouped thousands ("11,800", "2,50,000"); OCR sometimes adds a space
+    # after the comma ("11, 800"), accepted only before a full 3-digit group.
+    r"(?P<num>\d{1,3}(?:,(?:\d{2,3}|\s\d{3}(?!\d)))+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
 )
 _DATE_RE = re.compile(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}")
 _MULTIPLIER_RE = re.compile(
@@ -75,7 +77,7 @@ _SEXED_RANGE_RE = re.compile(
 def parse_number(text) -> Optional[float]:
     """Float from a printed number, tolerating Indian digit grouping ("2,50,000")."""
     try:
-        return float(str(text).replace(",", "").strip())
+        return float(str(text).replace(",", "").replace(" ", "").strip())
     except (TypeError, ValueError):
         return None
 

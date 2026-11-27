@@ -159,9 +159,55 @@ def _image_to_page_content(img: Image.Image, page_num: int, dpi: Optional[int] =
 
 def _ocr_image(img: Image.Image, dpi: Optional[int] = PDF_RASTER_DPI) -> str:
     """Tesseract with PSM 3 (auto layout: Indian reports mix a patient block
-    with multi-column tables) and preserved inter-word spacing (keeps columns)."""
+    with multi-column tables), then rows rebuilt from word positions."""
     config = TESSERACT_CONFIG + (f" --dpi {dpi}" if dpi else "")
-    return pytesseract.image_to_string(_preprocess_image(img), config=config)
+    data = pytesseract.image_to_data(_preprocess_image(img), config=config, output_type=pytesseract.Output.DICT)
+    return _layout_rows(data)
+
+
+# Two Tesseract lines whose vertical extents overlap by at least this share
+# of the shorter one are printed on the same row.
+_SAME_ROW_OVERLAP = 0.5
+
+
+def _layout_rows(data: dict) -> str:
+    """Reassemble table rows from Tesseract's word boxes.
+
+    With wide column gaps, PSM 3 often segments a table into one block per
+    column, so plain text output reads "all names, then all units, then all
+    ranges" and every row loses its unit, flag and range.  Each Tesseract line
+    is still correct within its block, so lines whose vertical extents overlap
+    are joined left-to-right into one row.  Column gaps become two spaces.
+    """
+    lines: dict[tuple, list[int]] = {}
+    for i, word in enumerate(data["text"]):
+        if word and word.strip():
+            key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+            lines.setdefault(key, []).append(i)
+
+    segments = []  # (top, bottom, left, text)
+    for idxs in lines.values():
+        idxs.sort(key=lambda i: data["left"][i])
+        segments.append((
+            min(data["top"][i] for i in idxs),
+            max(data["top"][i] + data["height"][i] for i in idxs),
+            data["left"][idxs[0]],
+            " ".join(data["text"][i].strip() for i in idxs),
+        ))
+
+    rows: list[list] = []  # [top, bottom, [(left, text), ...]]
+    for top, bottom, left, text in sorted(segments):
+        for row in rows:
+            overlap = min(bottom, row[1]) - max(top, row[0])
+            if overlap >= _SAME_ROW_OVERLAP * min(bottom - top, row[1] - row[0]):
+                row[2].append((left, text))
+                row[0], row[1] = min(top, row[0]), max(bottom, row[1])
+                break
+        else:
+            rows.append([top, bottom, [(left, text)]])
+
+    rows.sort(key=lambda r: r[0])
+    return "\n".join("  ".join(text for _, text in sorted(row[2])) for row in rows)
 
 
 def _preprocess_image(img: Image.Image) -> Image.Image:

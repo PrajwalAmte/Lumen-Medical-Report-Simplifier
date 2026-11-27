@@ -5,7 +5,19 @@ import pytest
 from app.services.ocr import extract_pages
 
 
-@patch("app.services.ocr.pytesseract.image_to_string", return_value="Sample extracted text")
+def _words(*words):
+    """Fake pytesseract.image_to_data output: (text, block, line, left, top)."""
+    keys = ("text", "block_num", "par_num", "line_num", "left", "top", "width", "height")
+    data = {k: [] for k in keys}
+    for text, block, line, left, top in words:
+        for k, v in zip(keys, (text, block, 1, line, left, top, 10 * len(text), 20)):
+            data[k].append(v)
+    return data
+
+
+@patch("app.services.ocr.pytesseract.image_to_data", return_value=_words(
+    ("Sample", 1, 1, 0, 0), ("extracted", 1, 1, 80, 0), ("text", 1, 1, 190, 0),
+))
 @patch("app.services.ocr.Image.open")
 def test_image_goes_through_tesseract(mock_image_open, mock_tesseract):
     mock_image_open.return_value = Mock()
@@ -39,3 +51,21 @@ def test_missing_file_propagates():
     with patch("app.services.ocr.Image.open", side_effect=FileNotFoundError("File not found")):
         with pytest.raises(FileNotFoundError):
             extract_pages("test.txt")
+
+
+def test_columns_split_into_blocks_are_rejoined_as_rows():
+    """PSM 3 can return a table one column per block; rows must be rebuilt."""
+    from app.services.ocr import _layout_rows
+
+    data = _words(
+        ("Haemoglobin", 1, 1, 0, 100), ("Platelets", 1, 2, 0, 140),   # names column
+        ("10.8", 2, 1, 300, 102), ("1.45", 2, 2, 300, 141),           # values column
+        ("g/dL", 3, 1, 450, 99), ("lakhs/cumm", 3, 2, 450, 142),      # units column
+    )
+    assert _layout_rows(data) == "Haemoglobin  10.8  g/dL\nPlatelets  1.45  lakhs/cumm"
+
+
+def test_layout_ignores_empty_words():
+    from app.services.ocr import _layout_rows
+
+    assert _layout_rows(_words(("", 1, 1, 0, 0), ("  ", 1, 1, 10, 0))) == ""
