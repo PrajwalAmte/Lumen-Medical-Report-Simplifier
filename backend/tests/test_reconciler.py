@@ -162,3 +162,23 @@ def test_fallback_summary_rebuilt_from_reconciled_values():
     assert "1 is outside the reference range: Hemoglobin" in out["overall_summary"]
     assert "_fallback" not in out
     assert any("temporarily unavailable" in w for w in out["extraction_warnings"])
+
+
+def test_small_decimals_keep_their_precision():
+    from app.services.reconciler import fmt_number
+    assert fmt_number(1.005) == "1.005"
+    assert fmt_number(108.46) == "108.46"
+    assert fmt_number(13.0) == "13"
+
+
+def test_calculated_indices_are_not_graded_by_distance():
+    """AIP 0.21 vs "< 0.11" is 90% over the limit, but "severe" would be a false alarm."""
+    t = _test(id="atherogenic_index", name="AIP", value=0.21, unit="", normal_min=None, normal_max=0.11)
+    [entry] = reconcile({"abnormal_values": [], "normal_values": [], "medicines": []}, _parsed([t]))["abnormal_values"]
+    assert entry["direction"] == "high" and entry["severity"] == "unknown"
+
+
+def test_ordinary_tests_are_still_graded():
+    [entry] = reconcile({"abnormal_values": [], "normal_values": [], "medicines": []}, _parsed([_test(value=2.0)]))["abnormal_values"]
+    assert entry["severity"] == "severe"
+

@@ -63,3 +63,10 @@ def sample_job_data():
         "stage": "uploading",
         "progress": 5,
     }
+
+
+@pytest.fixture(autouse=True)
+def private_history_dir(tmp_path, monkeypatch):
+    """Lumen's saved history must never touch the real ~/.lumen during tests."""
+    monkeypatch.setenv("LUMEN_HOME", str(tmp_path / "lumen_home"))
+

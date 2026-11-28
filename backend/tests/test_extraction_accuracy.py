@@ -187,3 +187,81 @@ def test_full_report_has_no_false_positives_and_no_misses():
 def test_ocr_digit_letter_confusion_in_names():
     v = _get(_run("HbAlc 7.2 % 4.0 - 5.6"), "hba1c")
     assert v is not None and v.value_numeric == 7.2
+
+
+# ---- Real report rows (Nov 2026 audit of a 12-page Indian lab report) ----
+# Row text only; no patient details.
+
+@pytest.mark.parametrize("line, test_id, value", [
+    ("R.D.W 14.4 % 11.6-14 Calculated", "rdw", 14.4),
+    ("PROTEIN, TOTAL 8.39 g/dL 6.6-8.3 Biuret", "total_protein", 8.39),
+    ("GAMMA GLUTAMYL 22.00 U/L <55 IFCC", "ggt", 22),
+    ("CHOL / HDL RATIO 3.88 0-4.97 Calculated", "cholesterol_hdl_ratio", 3.88),
+    ("TRI-IODOTHYRONINE (T3, TOTAL) 99.7 ng/dL 84.6-202 ECLIA", "t3", 99.7),
+    ("BILIRUBIN CONJUGATED (DIRECT) 0.08 mg/dL <0.2 DPD", "direct_bilirubin", 0.08),
+    ("BILIRUBIN (INDIRECT) 0.45 mg/dL 0.0-1.1 Calculated", "indirect_bilirubin", 0.45),
+    ("NON-HDL CHOLESTEROL 146 mg/dL <130 Calculated", "non_hdl_cholesterol", 146),
+    ("Neutrophil lymphocyte ratio (NLR) 1.44 0.78- 3.53 Calculated", "nlr", 1.44),
+    ("ATHEROGENIC INDEX (AIP) 0.210 <0.11 Calculated", "atherogenic_index", 0.21),
+    ("AST (SGOT) / ALT (SGPT) RATIO (DE 0.8 <1.15 Calculated", "ast_alt_ratio", 0.8),
+    (".eGFR - ESTIMATED GLOMERULAR 108.36 mL/min/1.73m² >60 CKD-EPI Formula 2021", "egfr", 108.36),
+    ("GLUCOSE, POST PRANDIAL (PP), 2 123 mg/dL Non-diabetic <140 ~ Hexokinase", "pp_glucose", 123),
+    ("NEUTROPHILS 3700.47 Cells/cu.mm 2000-7000 Calculated", "neutrophils_absolute", 3700.47),
+    ("LYMPHOCYTES 2573.93 Cells/cu.mm 1000-3000 Calculated", "lymphocytes_absolute", 2573.93),
+    ("pH 6.50 5-7.5 Automated-Reflectance", "urine_ph", 6.5),
+    ("SP. GRAVITY 1.005 Automated-Reflectance", "urine_specific_gravity", 1.005),
+    ("Pus Cells 3 /hpf 0-5 Automated Image", "urine_pus_cells", 3),
+    ("EPITHELIAL CELLS 0 /hpf < 10 Automated Image", "urine_epithelial_cells", 0),
+])
+def test_real_report_rows(line, test_id, value):
+    v = _get(_run(line), test_id)
+    assert v is not None, f"{test_id} not extracted from {line!r}"
+    assert v.value_numeric == pytest.approx(value)
+    assert v.validator_status != "rejected", v.validator_note
+
+
+@pytest.mark.parametrize("line, wrong_test", [
+    ("NON-HDL CHOLESTEROL 146 mg/dL <130 Calculated", "hdl"),
+    ("BILIRUBIN CONJUGATED (DIRECT) 0.08 mg/dL <0.2 DPD", "total_bilirubin"),
+    ("BILIRUBIN (INDIRECT) 0.45 mg/dL 0.0-1.1 Calculated", "total_bilirubin"),
+    ("Neutrophil lymphocyte ratio (NLR) 1.44 0.78- 3.53 Calculated", "lymphocytes"),
+    ("AST (SGOT) / ALT (SGPT) RATIO (DE 0.8 <1.15 Calculated", "sgot"),
+    ("NEUTROPHILS 3700.47 Cells/cu.mm 2000-7000 Calculated", "neutrophils"),
+    ("RBC 0 /hpf 0-2 Automated Image", "rbc_count"),
+])
+def test_qualified_rows_never_feed_the_base_test(line, wrong_test):
+    """A ratio, a fraction or a urine count must never be read as the plain blood test."""
+    assert _get(_run(line), wrong_test) is None
+
+
+def test_percent_and_absolute_counts_both_kept():
+    r = _run("NEUTROPHILS 51.9 % 40-80 Flow cytometry\nNEUTROPHILS 3700.47 Cells/cu.mm 2000-7000 Calculated")
+    assert _get(r, "neutrophils").value_numeric == 51.9
+    assert _get(r, "neutrophils_absolute").value_numeric == 3700.47
+
+
+def test_method_word_is_not_a_unit():
+    v = _get(_run("SP. GRAVITY 1.005 Automated-Reflectance"), "urine_specific_gravity")
+    assert (v.value_numeric, v.unit) == (1.005, "")
+
+
+def test_phone_number_is_not_urine_ph():
+    assert _get(_run("Lab Ph: 080-2345 6789"), "urine_ph") is None
+
+
+def test_signed_value_only_for_signed_tests():
+    assert _get(_run("ATHEROGENIC INDEX (AIP) -0.05 <0.11"), "atherogenic_index").value_numeric == -0.05
+    assert _get(_run("Hemoglobin -13.5 g/dL"), "hemoglobin").value_numeric == 13.5
+
+
+def test_esr_unit_printed_as_mm_is_accepted():
+    v = _get(_run("ESR 3 mm at the end 0-15 Kinetic photometry"), "esr")
+    assert v.validator_status == "passed"
+
+
+def test_formula_method_name_is_not_a_formula_line():
+    assert classify_line(".eGFR 108.36 mL/min/1.73m² >60 CKD-EPI Formula 2021") == LINE_UNKNOWN
+
+
+def test_stray_number_before_value_is_skipped_only_when_next_has_unit():
+    assert _get(_run("Hemoglobin 13.5 13.0 - 17.0"), "hemoglobin").value_numeric == 13.5

@@ -106,7 +106,7 @@ def fmt_number(x: Optional[float]) -> str:
         return ""
     if float(x).is_integer():
         return str(int(x))
-    return f"{x:.2f}".rstrip("0").rstrip(".")
+    return f"{x:.4f}".rstrip("0").rstrip(".")  # 1.005 must not print as "1"
 
 
 def format_value(t: dict) -> str:
@@ -248,6 +248,15 @@ def _conversion_note(t: dict) -> Optional[str]:
     return f"Your report showed {shown}; converted to standard units for comparison."
 
 
+def _severity(t: dict, direction: Optional[str]) -> str:
+    """Distance from the limit grades most tests, but not calculated indices,
+    ratios or narrow-scale values (urine pH, cells per field), where a large
+    percentage is routine and the label would only alarm."""
+    if TEST_CATALOG.get(t.get("id") or "", {}).get("grade_by_distance") is False:
+        return "unknown"
+    return compute_severity(t.get("value"), t.get("normal_min"), t.get("normal_max"), direction)
+
+
 def _build_entry(t: dict, matched: Optional[_LLMEntry]) -> Tuple[dict, bool]:
     abnormal, direction = compute_status(
         t.get("value"), t.get("normal_min"), t.get("normal_max"),
@@ -281,7 +290,7 @@ def _build_entry(t: dict, matched: Optional[_LLMEntry]) -> Tuple[dict, bool]:
     if abnormal:
         entry.update({
             "direction": direction,
-            "severity": compute_severity(t.get("value"), t.get("normal_min"), t.get("normal_max"), direction),
+            "severity": _severity(t, direction),
             "common_causes": pick("common_causes"),
             "what_to_ask_doctor": pick("what_to_ask_doctor"),
             "health_risks": llm.get("health_risks") or [],

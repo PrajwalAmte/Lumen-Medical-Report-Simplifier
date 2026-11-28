@@ -55,7 +55,7 @@ _ECHO_PATTERN = re.compile(
 )
 
 _RADIOLOGY_PATTERN = re.compile(
-    r"\b(x-?ray|radiograph|ct[- ]scan|mri|opacity|consolidation"
+    r"\b(x-?ray|radiograph|ct[- ]scan|mri|ultrasound|ultrasonography|sonograph\w*|usg|opacity|consolidation"
     r"|cardiomegaly|pleural[- ]effusion|pneumothorax|fracture|lesion"
     r"|calcification|chest[- ]pa|lateral[- ]view|impression:)\b",
     re.IGNORECASE,

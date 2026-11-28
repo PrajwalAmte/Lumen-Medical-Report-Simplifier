@@ -249,16 +249,35 @@ All five containers start automatically. The API is available at `http://localho
 
 Lumen also runs as a local [MCP](https://modelcontextprotocol.io) server, so Claude Code, Claude Desktop, Cursor or any MCP host can read lab reports with Lumen's deterministic pipeline (OCR → parse → unit normalization → validation → reconciliation). The host's own model writes the explanation; Lumen supplies values it can trust.
 
+**Reading reports** (read-only; nothing is saved):
+
 | Tool | What it does |
 |---|---|
-| `analyze_report_file(path)` | Reads a local PDF/JPG/PNG and returns every test with value, unit, range, high/low, severity, medicines, and what to double-check |
-| `analyze_report_text(text)` | Same, for report text the user pasted |
+| `analyze_report_file(path)` | Reads a local PDF/JPG/PNG: every test with value, unit, range, high/low, severity, medicines, and what to double-check. Imaging and ECG reports return their findings and impression. |
+| `analyze_report_text(text, from_image=false)` | Same, for report text the user pasted or transcribed from an image |
+| `view_report_images(path, pages?)` | The report's pages as images, so your agent's own vision model can read handwriting, photos and faint scans |
 | `lookup_test(name)` | Reference data for one test: unit, typical ranges (male/female), meaning, common causes |
 | `list_supported_tests(category?)` | The tests Lumen recognises, by category |
 
+Results are deliberately lean: facts only, about a fifth of the tokens of the full explanation (a 12-page, 58-test report is about 1,100 tokens). Pass `include_explanations=true` for the meaning, causes and doctor questions of the abnormal values, or use `lookup_test`.
+
+**History and trends** (opt-in; see Privacy below):
+
+| Tool | What it does |
+|---|---|
+| `save_report_to_history(path or text, report_date?, label?)` | Keeps a report's values and date. The date is read from the report; pass `report_date` if none is printed. Saving the same report twice changes nothing. Values that failed validation are not saved. |
+| `list_saved_reports()` | What is saved, newest first, and where |
+| `get_test_history(test)` | One test across all saved reports with its trend: rising/falling/stable, change, lowest/highest, how often it was out of range |
+| `history_overview()` | What changed since the previous report: biggest changes, newly out of range, back in range, out of range every time |
+| `delete_saved_report(report_id or delete_all)` | Removes one report or everything |
+
 There is also an `explain_report` prompt.
 
+**Handwriting and photos:** when OCR finds nothing on an image page, `analyze_report_file` reports `unread_pages`. The agent then calls `view_report_images`, reads the page itself, and sends what it transcribed to `analyze_report_text(from_image=true)`, so the usual validation still runs and values are marked as read from an image. No extra cloud call is made by Lumen.
+
 **Privacy:** the server runs entirely on your machine. It makes no LLM call, needs no API keys, and keeps the cloud vision tier off unless you set `LUMEN_MCP_ALLOW_VISION=true`. Your agent's model provider still sees the results the agent reads.
+
+**History is off until you ask for it.** Analysing a report never saves anything; only `save_report_to_history` does, and the server tells the agent to ask you first. A saved report is test values, units, ranges, status, its date, how it was read, and an optional label you chose. It is never your name, IDs, file path or report text. It lives in `~/.lumen/history.db` (change with `LUMEN_HOME`), in a folder only you can open, and never leaves your computer.
 
 ### Setup
 

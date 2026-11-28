@@ -224,5 +224,6 @@ class TestHardLimitsCompleteness:
     def test_all_limits_are_valid_ranges(self):
         for test_id, (lo, hi) in HARD_LIMITS.items():
             assert lo < hi, f"Invalid hard limit for {test_id}: {lo} >= {hi}"
-            assert lo >= 0 or test_id in {"egfr"}, \
+            # AIP is log10(TG/HDL): negative values are normal.
+            assert lo >= 0 or test_id in {"egfr", "atherogenic_index"}, \
                 f"Unexpected negative lower limit for {test_id}"

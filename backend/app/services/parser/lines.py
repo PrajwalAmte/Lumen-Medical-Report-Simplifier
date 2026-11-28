@@ -22,7 +22,7 @@ _FORMULA_RE = re.compile(
     r"""
     \d\s*[×x\*]\s*\d                   # product e.g. 28.7 × 1.5
     | \(\s*\d[\d.]*\s*[×x\*\+\-]\s*\d  # parenthesised arithmetic
-    | \b(?:formula|eag|conversion|equation)\b
+    | \b(?:eag|conversion|equation)\b     # not "formula": "CKD-EPI Formula" is a method name
     | =\s*\(?\s*\d[\d.]*\s*[×x\*/]     # "= 28.7 x HbA1c"
     """,
     re.IGNORECASE | re.VERBOSE,

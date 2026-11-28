@@ -15,8 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from app.services.catalog import UNITS
-from app.services.units import normalize_unit
+from app.services.catalog import TEST_CATALOG, UNITS
+from app.services.units import count_unit_factor, normalize_unit, unit_key
 
 Range = Tuple[Optional[float], Optional[float], str]
 
@@ -26,6 +26,7 @@ class Reading:
     raw_value: str
     value: float
     qualifier: str          # "" | "<" | ">"
+    minus: bool             # a "-" touched the number ("-0.05"); only signed tests use it
     unit: str               # catalog spelling when known
     flag: str               # "" | "H" | "L"
     ref_min: Optional[float]
@@ -51,6 +52,9 @@ _NUMBER_RE = re.compile(
     r"(?P<num>\d{1,3}(?:,(?:\d{2,3}|\s\d{3}(?!\d)))+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
 )
 _DATE_RE = re.compile(r"\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}")
+# "GLUCOSE, POST PRANDIAL (PP), 2 123 mg/dL": a label fragment ("2 HOURS",
+# wrapped onto the next line) leaves a bare number right before the value.
+_NEXT_NUMBER_WITH_UNIT_RE = re.compile(r"\s+(?=\d)(?P<num>[\d,]*\d(?:\.\d+)?)\s*(?P<unit>[A-Za-zµμ%/][^\s]*)")
 _MULTIPLIER_RE = re.compile(
     r"\s*(?:[x×*]\s*10\s*(?:\^|\*|e)?\s*(?P<e1>\d{1,2})"
     r"|10\s*(?:\^|\*)\s*(?P<e2>\d{1,2})"
@@ -95,6 +99,11 @@ def read_value(segment: str, max_gap_words: int, sex: Optional[str] = None) -> O
     if not nm:
         return None
     end = nm.end()
+    nxt = _NEXT_NUMBER_WITH_UNIT_RE.match(segment, end)
+    if nxt and not nm.group("qual") and not _MULTIPLIER_RE.match(segment, end) and _looks_like_unit(nxt.group("unit")):
+        pos = nxt.start("num")
+        nm = _NUMBER_RE.match(segment, pos)
+        end = nm.end()
     # A number glued to letters ("2nd", "25OH") is part of a word, not a value.
     if end < len(segment) and segment[end].isalpha() and not _UNIT_RE.match(segment, end):
         return None
@@ -116,6 +125,7 @@ def read_value(segment: str, max_gap_words: int, sex: Optional[str] = None) -> O
         raw_value=nm.group("num"),
         value=value,
         qualifier=qualifier,
+        minus=pos > 0 and segment[pos - 1] in "-−" and (pos == 1 or segment[pos - 2] in " \t:("),
         unit=normalize_unit(unit) if unit else "",
         flag=flag,
         ref_min=ref_min,
@@ -138,7 +148,10 @@ def _skip_to_number(segment: str, max_gap_words: int) -> Optional[Tuple[int, str
             continue
         if ch in _PARENS:
             close = segment.find(_PARENS[ch], pos + 1)
-            if close == -1 or close - pos > _MAX_PARENTHETICAL_LEN:
+            if close == -1:
+                pos += 1  # truncated "(DE" — step over the lone bracket
+                continue
+            if close - pos > _MAX_PARENTHETICAL_LEN:
                 return None
             inner = segment[pos + 1:close].strip()
             if _looks_like_unit(inner):
@@ -185,15 +198,34 @@ def _read_unit(segment: str, pos: int, flag: str, unit_hint: str) -> Tuple[str, 
             pos = fm.end()
             continue
         token = um.group("unit")
-        if token.lower() != "to":
+        if _is_known_unit(token):
             unit = token
             pos = um.end()
-        break
+        break  # a method word ("Automated", "Calculated") is not a unit
 
     unit = unit or unit_hint
     if multiplier:
         unit = multiplier + ("/" + unit.lstrip("/") if unit else "")
     return unit, flag, pos
+
+
+# Every unit spelling the catalog knows, plus the units.json spellings.
+_KNOWN_UNIT_KEYS = {
+    unit_key(u)
+    for meta in TEST_CATALOG.values()
+    for u in [meta.get("unit", ""), *(meta.get("allowed_unit_classes") or [])]
+    if u
+} | {unit_key(u) for u in UNITS} | {unit_key(u) for u in UNITS.values()}
+
+
+def _is_known_unit(token: str) -> bool:
+    key = unit_key(token)
+    return (
+        key in _KNOWN_UNIT_KEYS
+        or unit_key(normalize_unit(token)) in _KNOWN_UNIT_KEYS
+        or count_unit_factor(token) is not None
+        or _looks_like_unit(token)
+    )
 
 
 def _flag_letter(token: str) -> str:

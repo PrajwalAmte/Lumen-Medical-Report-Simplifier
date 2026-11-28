@@ -21,6 +21,7 @@ Downstream (app.services.pipeline): ontology.normalize → medical_validator.val
 
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional, Tuple
 
 from app.models.extraction import ExtractedValue, ExtractionResult, PageContent
@@ -30,6 +31,7 @@ from app.services.parser.lines import LINE_HEADER, classify_line
 from app.services.parser.medicines import extract_medicines
 from app.services.parser.patient import detect_patient_sex
 from app.services.parser.reader import read_value
+from app.services.parser.routing import changed_analyte, route_by_unit
 from app.services.parser.scoring import score_candidate
 
 __all__ = ["parse_pages", "extract_test_values", "extract_medicines", "detect_patient_sex"]
@@ -64,26 +66,38 @@ def extract_test_values(pages: List[PageContent], sex: Optional[str] = None) -> 
             names = find_test_names(line)
             for i, name in enumerate(names):
                 segment_end = names[i + 1].start if i + 1 < len(names) else len(line)
-                reading = read_value(line[name.end:segment_end], name.max_gap_words, sex)
+                segment = line[name.end:segment_end]
+                reading = read_value(segment, name.max_gap_words, sex)
                 if reading is None:
                     continue
+                gap_text = segment[:_first_digit(segment)]
+                if changed_analyte(line, name.start, name.alias, gap_text):
+                    continue
+
+                test_id = route_by_unit(name.test_id, reading.unit)
+                meta = TEST_CATALOG.get(test_id)
+                if meta is None:
+                    continue
+                value = reading.value
+                if reading.minus and (meta.get("hard_limit_min") or 0) < 0:
+                    value = -value  # signed tests only, e.g. AIP can be negative
 
                 score = score_candidate(
-                    value=reading.value,
+                    value=value,
                     unit=reading.unit,
-                    test_id=name.test_id,
+                    test_id=test_id,
                     alias=name.alias,
                     line_type=line_type,
-                    catalog_unit=TEST_CATALOG[name.test_id].get("unit", ""),
+                    catalog_unit=meta.get("unit", ""),
                     has_report_range=reading.has_range,
                 )
-                if name.test_id in best and best[name.test_id][0] >= score:
+                if test_id in best and best[test_id][0] >= score:
                     continue
-                best[name.test_id] = (score, ExtractedValue(
-                    test_id=name.test_id,
+                best[test_id] = (score, ExtractedValue(
+                    test_id=test_id,
                     raw_name=line[name.start:name.end].strip(),
                     raw_value=reading.raw_value,
-                    value_numeric=reading.value,
+                    value_numeric=value,
                     unit=reading.unit,
                     ref_range_raw=reading.ref_raw,
                     ref_min=reading.ref_min,
@@ -97,3 +111,8 @@ def extract_test_values(pages: List[PageContent], sex: Optional[str] = None) -> 
                 ))
 
     return [value for score, value in best.values() if score >= 0]
+
+
+def _first_digit(text: str) -> int:
+    m = re.search(r"\d", text)
+    return m.start() if m else len(text)

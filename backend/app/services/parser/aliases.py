@@ -73,7 +73,7 @@ def build_pattern(alias: str) -> str:
     confusions are accepted ("HbAlc", "Vitamin Bl2").
     """
     stripped = alias.strip()
-    escaped = re.escape(stripped).replace(r"\ ", r"\s+")
+    escaped = re.escape(stripped).replace(r"\ ", r"\s+").replace("/", r"\s*/\s*")
     escaped = re.sub(r"(?<=[A-Za-z])1|1(?=[A-Za-z])", "[1lI]", escaped)
     escaped = re.sub(r"(?<=[A-Za-z])0|0(?=[A-Za-z])", "[0O]", escaped)
     if len(stripped) <= SHORT_ALIAS_MAX_LEN:

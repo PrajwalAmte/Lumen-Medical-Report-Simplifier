@@ -22,12 +22,16 @@ TSH (Ultrasensitive) CLIA  2.1      uIU/mL        0.27 - 4.2"""
 
 
 async def call(tool: str, **args):
-    _content, structured = await server.mcp.call_tool(tool, args)
-    return structured
+    return (await server.mcp.call_tool(tool, args)).structuredContent
 
 
-def by_id(entries):
-    return {e["test_id"]: e for e in entries}
+def by_test(rows):
+    """Abnormal rows keyed by test name."""
+    return {r["test"]: r for r in rows}
+
+
+def normal_row(result, name):
+    return next(r for r in result["normal_values"] if r.startswith(name + ":"))
 
 
 # ---- analyze_report_text ----
@@ -37,23 +41,22 @@ async def test_text_report_values_are_validated_facts():
 
     assert result["patient_sex"] == "female"
     assert result["summary"]["tests_found"] == 5
-    abnormal = by_id(result["abnormal_values"])
-    assert abnormal["hemoglobin"]["value"] == "10.8 g/dL"
-    assert abnormal["hemoglobin"]["direction"] == "low"
-    assert abnormal["wbc_count"]["direction"] == "high"
-    assert abnormal["hdl"]["normal_range"] == "> 50 mg/dL"     # one-sided range kept
+    abnormal = by_test(result["abnormal_values"])
+    assert abnormal["Hemoglobin"]["value"] == "10.8 g/dL"
+    assert abnormal["Hemoglobin"]["direction"] == "low"
+    assert abnormal["WBC Count"]["direction"] == "high"
+    assert abnormal["HDL Cholesterol"]["range"] == "> 50"       # one-sided range kept
 
-    glucose = by_id(result["normal_values"])["fasting_glucose"]
-    assert glucose["value"] == "99.1 mg/dL"                     # SI value converted …
-    assert glucose["normal_range"] == "70.3 – 100.9 mg/dL"      # … with its range
-    assert "5.5 mmol/L" in glucose["conversion_note"]
-    assert "never diagnose" in result["guidance"]
+    glucose = normal_row(result, "Fasting Blood Glucose")
+    assert glucose == "Fasting Blood Glucose: 99.1 mg/dL (range 70.3 – 100.9)"   # SI value and range converted
+    assert any("5.5 mmol/L" in note for note in result["check"])
+    assert "Never diagnose" in result["guidance"]
 
 
-async def test_entries_drop_empty_fields():
+async def test_empty_fields_are_dropped():
     result = await call("analyze_report_text", text="TSH 2.1 uIU/mL 0.27 - 4.2")
-    [tsh] = result["normal_values"]
-    assert all(v not in (None, "", [], {}) for v in tsh.values())
+    assert "abnormal_values" not in result and "check" not in result and "medicines" not in result
+    assert "values_rejected_as_unrealistic" not in result["summary"]
 
 
 async def test_text_without_results_explains_what_to_do():
@@ -119,7 +122,7 @@ async def test_photo_report_is_read_with_ocr(tmp_path):
     result = await call("analyze_report_file", path=str(photo))
 
     assert result["read_from"] == "tesseract"
-    assert by_id(result["abnormal_values"])["hemoglobin"]["value"] == "10.8 g/dL"
+    assert by_test(result["abnormal_values"])["Hemoglobin"]["value"] == "10.8 g/dL"
     assert any("read from an image" in w for w in result["warnings"])
 
 
@@ -161,10 +164,16 @@ def test_cloud_vision_off_by_default():
     assert server.settings.VISION_ENABLED is False
 
 
-async def test_tools_are_read_only():
-    for tool in await server.mcp.list_tools():
-        assert tool.annotations.readOnlyHint is True
-        assert tool.annotations.openWorldHint is False
+WRITE_TOOLS = {"save_report_to_history", "delete_saved_report"}
+
+
+async def test_only_history_tools_write_and_none_reach_the_network():
+    tools = await server.mcp.list_tools()
+    writers = {t.name for t in tools if not t.annotations.readOnlyHint}
+    assert writers == WRITE_TOOLS
+    assert all(t.annotations.openWorldHint is False for t in tools)
+    destructive = {t.name for t in tools if t.annotations.destructiveHint}
+    assert destructive == {"delete_saved_report"}
 
 
 async def test_library_prints_never_reach_stdout(monkeypatch):
@@ -172,3 +181,88 @@ async def test_library_prints_never_reach_stdout(monkeypatch):
     monkeypatch.setattr(sys, "stdout", fake_stdout)
     await server._in_thread(lambda: print("noisy OCR library"))
     assert fake_stdout.getvalue() == ""
+
+
+# ---- narrative reports ----
+
+ULTRASOUND = """Patient Name : Mr. Test Person Advised/Pres Doctor : --
+Age/ Gender : 30 Yrs / Male Department : Radiology
+UHID : X.0001 Qualification : --
+DEPARTMENT OF RADIOLOGY
+ULTRASOUND ABDOMEN AND PELVIS
+LIVER: Appears normal in size, shape and echopattern.
+KIDNEYS: Both kidneys appear normal in size. No calculi.
+IMPRESSION:
+NO SIGNIFICANT SONOGRAPHIC ABNORMALITY DETECTED.
+---End Of The Report---
+Dr.Some Radiologist
+MBBS, DMRD"""
+
+
+async def test_narrative_report_returns_findings_without_identifiers():
+    result = await call("analyze_report_text", text=ULTRASOUND)
+    n = result["narrative"]
+    assert "radiology" in n["type"]
+    assert n["title"] == "ULTRASOUND ABDOMEN AND PELVIS"
+    assert any(f.startswith("LIVER") for f in n["findings"])
+    assert n["impression"] == ["NO SIGNIFICANT SONOGRAPHIC ABNORMALITY DETECTED."]
+    flat = str(n)
+    assert "Test Person" not in flat and "UHID" not in flat and "MBBS" not in flat
+    assert not any("couldn't find any test results" in w for w in result.get("warnings", []))
+    assert "narrative report" in result["guidance"]
+
+
+async def test_ecg_report_is_narrative():
+    text = "DEPARTMENT OF CARDIOLOGY\nECG\nObservation :-\n1. Normal Sinus Rhythm.\nImpression:-\nNORMAL RESTING ECG."
+    n = (await call("analyze_report_text", text=text))["narrative"]
+    assert "ecg" in n["type"] and n["impression"] == ["NORMAL RESTING ECG."]
+
+
+async def test_lab_report_has_no_narrative():
+    assert "narrative" not in await call("analyze_report_text", text=REPORT)
+
+
+async def test_signature_and_notes_are_kept_out_of_the_impression():
+    text = ULTRASOUND.replace("---End Of The Report---\n", "") + "\nNOTE:-KINDLY KEEP THE FILM\nDr.RAMESH G"
+    n = (await call("analyze_report_text", text=text))["narrative"]
+    assert n["impression"] == ["NO SIGNIFICANT SONOGRAPHIC ABNORMALITY DETECTED."]
+    assert n["notes"] == ["KINDLY KEEP THE FILM"]
+
+
+async def test_service_checklist_naming_xray_is_not_a_narrative():
+    text = "Sno. Service Name Department\n7 CHEST PA X Ray Radiology\n8 ECG Cardiology\n9 LIPID PROFILE Biochemistry"
+    assert "narrative" not in await call("analyze_report_text", text=text)
+
+
+
+# ---- images and handwriting: the host model reads the page ----------------
+
+def _photo(tmp_path, size=(3000, 2000)):
+    from PIL import Image
+    path = tmp_path / "handwritten.png"
+    Image.new("RGB", size, "white").save(path)
+    return path
+
+
+async def test_view_report_images_returns_downscaled_jpeg(tmp_path):
+    import base64, io
+    from PIL import Image
+    result = await server.mcp.call_tool("view_report_images", {"path": str(_photo(tmp_path))})
+    images = [c for c in result.content if c.type == "image"]
+    assert len(images) == 1 and images[0].mimeType == "image/jpeg"
+    assert max(Image.open(io.BytesIO(base64.b64decode(images[0].data))).size) <= 1568
+    assert "from_image=true" in result.content[0].text
+
+
+async def test_view_report_images_rejects_a_missing_page(tmp_path):
+    with pytest.raises(ToolError, match="no page 5"):
+        await server.mcp.call_tool("view_report_images", {"path": str(_photo(tmp_path)), "pages": [5]})
+
+
+async def test_text_transcribed_from_an_image_is_marked_and_still_validated():
+    text = "Haemoglobin 10.8 g/dL 12.0 - 15.5\nTSH 2.1 mg/dL 0.27 - 4.2"
+    result = await server.mcp.call_tool("analyze_report_text", {"text": text, "from_image": True})
+    data = result.structuredContent
+    assert data["source"] == "transcribed from image" and data["read_from"] == "vlm"
+    assert any("read from an image" in w for w in data["warnings"])
+    assert any(r["test"] == "Hemoglobin" for r in data["abnormal_values"])

@@ -36,6 +36,7 @@ This document captures every concept, technology, and lesson learned while build
 28. [Clean Architecture Refactor — Design Patterns in Practice](#28-clean-architecture-refactor--design-patterns-in-practice)
 29. [Testing Lessons](#29-testing-lessons)
 30. [Takeaways Checklist](#30-takeaways-checklist)
+31. [MCP Server — Lumen as a Tool for AI Agents](#31-mcp-server--lumen-as-a-tool-for-ai-agents)
 
 ---
 
@@ -1200,6 +1201,86 @@ The same table can reach the parser with different whitespace depending on how i
 
 ---
 
+### Bug 24 — Photos with wide column gaps lost every unit, flag and range
+
+**Symptom**
+A clean photo of a report returned all five values, but with no units and no ranges. `11,800` came back as `11`.
+
+**Root Cause**
+With PSM 3 (automatic page segmentation), Tesseract split the table into one block per column. Plain-text output then read "all test names, then all values, then all units, then all ranges", so no line held a complete row. An earlier test photo had narrower gaps and happened to segment row-wise, which hid the problem.
+
+**Fix**
+Read word boxes with `image_to_data` instead of `image_to_string`, then rebuild rows: Tesseract lines whose vertical extents overlap by at least half belong to the same printed row, joined left to right with a double space as the column gap. Each Tesseract line is still correct inside its block, so this also tolerates slightly skewed photos.
+
+**Lesson**
+OCR "text" is a layout decision made by the engine. When the structure matters (tables), take positions and rebuild the structure yourself rather than trusting the engine's reading order.
+
+---
+
+### Bug 25 — OCR's `11, 800` read as 11
+
+**Symptom**
+WBC values with thousands separators lost everything after the comma on scanned reports.
+
+**Root Cause**
+OCR inserts a space after commas. The number pattern only accepted `11,800`.
+
+**Fix**
+Accept one space after a grouping comma, but only before exactly three digits, so `Sodium 140, Potassium 4.5` is never merged into one number. Both cases are regression tests.
+
+**Lesson**
+Every "be tolerant of noise" rule needs a twin test proving it doesn't swallow a legitimate neighbouring case.
+
+---
+
+### Bug 26 — `pytesseract==0.3.10` crashed on Python 3.14+
+
+**Symptom**
+`ImportError: cannot import name 'find_loader' from 'pkgutil'` as soon as OCR was imported on a new machine.
+
+**Root Cause**
+`pkgutil.find_loader` was deprecated and then removed from Python. The pin had shown a `DeprecationWarning` for months, which nobody acted on. Docker uses Python 3.12, so production wasn't affected; the new local environment (3.15) was.
+
+**Fix**
+`pytesseract>=0.3.13`.
+
+**Lesson**
+Deprecation warnings in the test output are future breakages with a date attached. Read the warnings summary occasionally, and pin to "at least the fixed version", not to an exact old one.
+
+---
+
+### Bug 27 — "Vision off" in the MCP server depended on import order
+
+**Symptom**
+A test asserting that the cloud vision tier was disabled passed alone but failed in the full suite.
+
+**Root Cause**
+The server set `VISION_ENABLED=false` in the environment before importing the app, assuming settings would be read afterwards. In the full suite another module had already built `settings`, so the environment change came too late.
+
+**Fix**
+Set the environment variable *and* assign `settings.VISION_ENABLED` directly after import.
+
+**Lesson**
+A privacy guarantee must not depend on import order. Enforce it on the live object, and test it in the full suite, not just in isolation.
+
+---
+
+### Bug 28 — `claude mcp add` registered a broken server
+
+**Symptom**
+The server was added successfully but could never start.
+
+**Root Cause**
+The setup command used `$PWD` and was meant to run from `backend/`. Run from the repo root, it pointed at the old `.venv` (left behind by an uninstalled Anaconda) and a `PYTHONPATH` that didn't contain the package. "Added" only means the config was written, not that the command works.
+
+**Fix**
+Re-added with absolute paths, then checked with `claude mcp list` (✓ Connected).
+
+**Lesson**
+For tool configs that store a command, prefer absolute paths in instructions, and always verify with the tool's own health check right after adding.
+
+---
+
 ## 18. Hybrid Extraction Architecture
 
 ### The core problem with a single pipeline
@@ -1738,10 +1819,81 @@ A quick list to re-read before the next project.
 - [ ] Delete dead code instead of keeping "compat" wrappers
 - [ ] Squash migrations only before the first deploy
 
+**Agent integrations (MCP)**
+- [ ] Reuse the core pipeline; keep the adapter thin and free of web-only dependencies
+- [ ] Return structured data plus explicit guidance for how the agent should present it
+- [ ] Keep stdout clean on stdio servers; log to stderr
+- [ ] Mark tools read-only when they are; default to local-only processing
+- [ ] Verify with a real client and the host's health check, not just in-process tests
+
 **Security & privacy**
 - [ ] `Cache-Control: private, no-store` on personal data
 - [ ] Constant-time comparison for secrets
 - [ ] Don't promise what the product can't guarantee ("doctor-approved")
+
+
+---
+
+## 31. MCP Server — Lumen as a Tool for AI Agents
+
+### Simple explanation
+
+MCP (Model Context Protocol) lets an AI agent — Claude Code, Claude Desktop, Cursor — call tools provided by a separate program. Lumen now ships one: `python -m lumen_mcp` starts a server the agent talks to over stdin/stdout. When a user says "explain my blood report", the agent calls Lumen to read the report, gets back validated values, and writes the explanation itself.
+
+### Why an MCP server instead of deploying the web app first
+
+| | Web app | MCP server |
+|---|---|---|
+| Needs a database, queue, storage | Yes | No — stateless, reads a file and returns |
+| Needs hosting | Yes | No — runs on the user's machine |
+| Medical reports leave the user's machine | Yes, to your server | No (only the agent's own model provider sees results) |
+| LLM cost | Yours | None — the agent's model does the writing |
+
+So the MCP server could ship *before* deployment, and it's the safer way to share a tool that handles health data.
+
+### Design
+
+```
+agent ──stdio──► lumen_mcp/server.py
+                   analyze_report_file / analyze_report_text
+                     └─ ocr.extract_pages → facts.extract_facts → reconcile({}, payload)
+                   lookup_test, list_supported_tests   (catalog)
+                   explain_report                      (prompt template)
+```
+
+- **Reuse, don't fork.** The deterministic part of the pipeline (parse → normalize → validate → payload) moved into `app/services/facts.py`. The web pipeline and the MCP server both call `extract_facts`, so an accuracy fix lands in both. The MCP server never imports the LLM, RAG or database code.
+- **The agent writes, Lumen decides.** The reconciler runs with an empty explanation, so every value, range, high/low status and warning comes from code. A `guidance` field in every result tells the agent the rules: copy values exactly, never diagnose, surface every warning, call catalog ranges "typical".
+- **Return structured data.** Tools return dicts, so the SDK publishes an output schema and the agent gets JSON rather than prose to re-parse. Empty fields are dropped so the model only sees what's known.
+- **Mark tools honestly.** All four tools carry `readOnlyHint=True` and `openWorldHint=False`, so hosts can auto-approve them safely.
+- **Errors the user can act on.** `UserFacingError` (damaged PDF, unreadable photo) becomes an MCP `ToolError` with the same plain-language message the web app shows. Bad paths, wrong file types and oversized files are refused with a clear reason.
+
+### stdio servers: stdout is the protocol
+
+With the stdio transport, every byte on stdout must be an MCP message. One stray `print` (an OCR library, a debug line) corrupts the session. Two rules keep it clean:
+
+- logging goes to stderr (`logging.basicConfig(stream=sys.stderr)`), and the app's JSON-to-stdout logger is never set up;
+- blocking pipeline calls run in a worker thread inside `contextlib.redirect_stdout(sys.stderr)`. This is safe because the SDK captured the real stdout when the transport started.
+
+### Privacy defaults
+
+- No LLM call and no API keys.
+- The cloud vision tier (which would upload report images) is **off** unless `LUMEN_MCP_ALLOW_VISION=true` — enforced on the settings object itself (Bug 27).
+- Settings that the web app requires (S3 bucket, database URL) are given harmless local defaults before the app is imported, so the server starts with zero configuration.
+
+### Testing an MCP server
+
+- **In process:** `await mcp.call_tool(name, args)` returns `(content, structured)`, which makes tool tests as fast as unit tests (20 tests in `tests/test_mcp_server.py`).
+- **Over a real connection:** a small script using `mcp.client.stdio` spawned the server exactly as a host would (separate process, minimal environment) and exercised every tool and the prompt. That run is what found Bug 24 — the in-process tests used pasted text, which never touches OCR layout.
+- **Know your test environment.** One failure under the minimal environment turned out to be the sandbox blocking Tesseract from reading `/tmp` when `TMPDIR` was unset — an artifact of the test setup, not a product bug. Reproduce the failing call outside the app (here: the exact `tesseract` command) before changing code.
+
+### Registering it
+
+```bash
+claude mcp add lumen -e PYTHONPATH=/abs/path/backend -- /abs/path/backend/.venv/bin/python -m lumen_mcp
+claude mcp list        # must show ✓ Connected
+```
+
+**Lesson**: A protocol adapter should be thin. Almost all of the value came from code that already existed; the work was isolating it from web-only dependencies, choosing safe defaults, and keeping stdout clean. Building the adapter also exercised the core pipeline in a new way and exposed a real OCR bug (Bug 24) that the web tests had missed.
 
 ---
 

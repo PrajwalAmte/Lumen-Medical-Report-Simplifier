@@ -1,9 +1,9 @@
 {
   "_metadata": {
     "version": "2.0.0",
-    "last_updated": "2026-03-07",
+    "last_updated": "2026-11-27",
     "source": "Indian lab reference ranges (NABL/ICMR guidelines)",
-    "test_count": 180
+    "test_count": 129
   },
   "hemoglobin": {
     "display_name": "Hemoglobin",
@@ -262,7 +262,10 @@
     "unit": "%",
     "aliases": [
       "red cell distribution width",
-      "rdw-cv"
+      "rdw-cv",
+      "r.d.w",
+      "r.d.w.",
+      "rdw cv"
     ],
     "normal_min": 11.5,
     "normal_max": 14.5,
@@ -472,7 +475,11 @@
     "hard_limit_max": 150.0,
     "allowed_unit_classes": [
       "mm/hr",
-      "mm/h"
+      "mm/h",
+      "mm",
+      "mm/1st hr",
+      "mm in 1st hr",
+      "mm/1hr"
     ]
   },
   "reticulocyte_count": {
@@ -604,7 +611,12 @@
     "unit": "mg/dL",
     "aliases": [
       "conjugated bilirubin",
-      "dbil"
+      "dbil",
+      "bilirubin conjugated (direct)",
+      "bilirubin (direct)",
+      "bilirubin direct",
+      "bilirubin, direct",
+      "bilirubin conjugated"
     ],
     "normal_min": 0,
     "normal_max": 0.3,
@@ -629,7 +641,11 @@
     "unit": "mg/dL",
     "aliases": [
       "unconjugated bilirubin",
-      "ibil"
+      "ibil",
+      "bilirubin (indirect)",
+      "bilirubin indirect",
+      "bilirubin, indirect",
+      "bilirubin unconjugated"
     ],
     "normal_min": 0.1,
     "normal_max": 0.9,
@@ -647,7 +663,11 @@
     "unit": "g/dL",
     "aliases": [
       "tp",
-      "serum protein"
+      "serum protein",
+      "protein, total",
+      "protein total",
+      "total proteins",
+      "proteins, total"
     ],
     "normal_min": 6.0,
     "normal_max": 8.3,
@@ -727,7 +747,8 @@
       "Kidney disease",
       "Autoimmune disease",
       "Multiple myeloma"
-    ]
+    ],
+    "grade_by_distance": false
   },
   "ggt": {
     "display_name": "GGT",
@@ -736,7 +757,10 @@
     "aliases": [
       "gamma gt",
       "gamma glutamyl transferase",
-      "ggtp"
+      "ggtp",
+      "gamma glutamyl",
+      "gamma glutamyl transpeptidase",
+      "gamma-glutamyl transferase"
     ],
     "normal_min": 0,
     "normal_max": 60,
@@ -1272,7 +1296,11 @@
     "unit": "",
     "aliases": [
       "tc/hdl ratio",
-      "cholesterol ratio"
+      "cholesterol ratio",
+      "chol/hdl ratio",
+      "cholesterol/hdl ratio",
+      "total cholesterol/hdl ratio",
+      "chol hdl ratio"
     ],
     "normal_min": 0,
     "normal_max": 5.0,
@@ -1282,7 +1310,8 @@
       "High cholesterol",
       "Low HDL",
       "Poor diet"
-    ]
+    ],
+    "grade_by_distance": false
   },
   "fasting_glucose": {
     "display_name": "Fasting Blood Glucose",
@@ -1454,7 +1483,11 @@
     "unit": "ng/dL",
     "aliases": [
       "total t3",
-      "triiodothyronine"
+      "triiodothyronine",
+      "tri-iodothyronine",
+      "t3, total",
+      "t3 total",
+      "tri-iodothyronine (t3, total)"
     ],
     "normal_min": 80,
     "normal_max": 200,
@@ -2190,7 +2223,8 @@
     "category": "urine",
     "unit": "",
     "aliases": [
-      "urinary ph"
+      "urinary ph",
+      "ph"
     ],
     "normal_min": 4.5,
     "normal_max": 8.0,
@@ -2201,7 +2235,10 @@
       "UTI",
       "Kidney stones",
       "Medications"
-    ]
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 14.0,
+    "grade_by_distance": false
   },
   "urine_specific_gravity": {
     "display_name": "Urine Specific Gravity",
@@ -2209,7 +2246,10 @@
     "unit": "",
     "aliases": [
       "sp gravity",
-      "spg"
+      "spg",
+      "sp. gravity",
+      "specific gravity",
+      "sp.gravity"
     ],
     "normal_min": 1.005,
     "normal_max": 1.03,
@@ -2219,7 +2259,10 @@
       "Dehydration (high)",
       "Excessive fluid intake (low)",
       "Kidney disease"
-    ]
+    ],
+    "hard_limit_min": 1.0,
+    "hard_limit_max": 1.06,
+    "grade_by_distance": false
   },
   "microalbumin": {
     "display_name": "Microalbumin (Urine)",
@@ -2910,5 +2953,265 @@
       "Hemorrhoids",
       "GI bleeding"
     ]
+  },
+  "non_hdl_cholesterol": {
+    "display_name": "Non-HDL Cholesterol",
+    "category": "lipid",
+    "unit": "mg/dL",
+    "aliases": [
+      "non-hdl cholesterol",
+      "non hdl cholesterol",
+      "non-hdl",
+      "non hdl"
+    ],
+    "normal_min": 0,
+    "normal_max": 130,
+    "meaning": "Non-HDL cholesterol is your total cholesterol minus HDL: all the cholesterol carried by particles that can build up in artery walls.",
+    "normal_meaning": "Your non-HDL cholesterol is in the desirable range.",
+    "common_causes": [
+      "Diet high in saturated fat",
+      "High triglycerides",
+      "Genetics",
+      "Diabetes",
+      "Hypothyroidism"
+    ],
+    "hard_limit_min": 10.0,
+    "hard_limit_max": 700.0,
+    "allowed_unit_classes": [
+      "mg/dL",
+      "mmol/L"
+    ]
+  },
+  "nlr": {
+    "display_name": "Neutrophil-Lymphocyte Ratio (NLR)",
+    "category": "cbc",
+    "unit": "",
+    "aliases": [
+      "neutrophil lymphocyte ratio",
+      "neutrophil-lymphocyte ratio",
+      "neutrophil to lymphocyte ratio",
+      "nlr"
+    ],
+    "normal_min": 0.78,
+    "normal_max": 3.53,
+    "meaning": "NLR compares neutrophils with lymphocytes. It is a general marker of the body's stress or inflammatory response, not a diagnosis on its own.",
+    "normal_meaning": "Your neutrophil-lymphocyte ratio is in the usual range.",
+    "common_causes": [
+      "Infection",
+      "Inflammation",
+      "Physical or emotional stress",
+      "Some medicines (e.g. steroids)"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 100.0,
+    "grade_by_distance": false
+  },
+  "atherogenic_index": {
+    "display_name": "Atherogenic Index of Plasma (AIP)",
+    "category": "lipid",
+    "unit": "",
+    "aliases": [
+      "atherogenic index of plasma",
+      "atherogenic index",
+      "aip"
+    ],
+    "normal_max": 0.11,
+    "meaning": "AIP is calculated from triglycerides and HDL cholesterol. Higher values suggest a lipid pattern linked to higher heart-disease risk.",
+    "normal_meaning": "Your atherogenic index is in the low-risk range.",
+    "common_causes": [
+      "High triglycerides",
+      "Low HDL cholesterol",
+      "Insulin resistance",
+      "Low physical activity"
+    ],
+    "hard_limit_min": -1.5,
+    "hard_limit_max": 2.0,
+    "grade_by_distance": false
+  },
+  "ast_alt_ratio": {
+    "display_name": "AST/ALT Ratio (De Ritis)",
+    "category": "lft",
+    "unit": "",
+    "aliases": [
+      "ast/alt ratio",
+      "sgot/sgpt ratio",
+      "ast (sgot) / alt (sgpt) ratio",
+      "de ritis ratio",
+      "ast:alt ratio"
+    ],
+    "normal_max": 1.15,
+    "meaning": "The AST/ALT (De Ritis) ratio compares two liver enzymes. Doctors use it alongside the individual values; on its own it has little meaning when both enzymes are normal.",
+    "normal_meaning": "Your AST/ALT ratio is in the usual range.",
+    "common_causes": [
+      "Alcohol-related liver injury",
+      "Advanced liver fibrosis",
+      "Muscle injury"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 20.0,
+    "grade_by_distance": false
+  },
+  "lymphocytes_absolute": {
+    "display_name": "Absolute Lymphocyte Count",
+    "category": "cbc",
+    "unit": "cells/mcL",
+    "aliases": [
+      "absolute lymphocytes",
+      "absolute lymphocyte count",
+      "alc"
+    ],
+    "normal_min": 1000,
+    "normal_max": 3000,
+    "meaning": "Lymphocytes fight viral infections and make antibodies. This is the actual number per microlitre of blood, not the percentage.",
+    "normal_meaning": "Your absolute lymphocyte count is normal.",
+    "common_causes": [
+      "Viral infection",
+      "Leukemia",
+      "HIV",
+      "Autoimmune disease"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 20000.0
+  },
+  "eosinophils_absolute": {
+    "display_name": "Absolute Eosinophil Count",
+    "category": "cbc",
+    "unit": "cells/mcL",
+    "aliases": [
+      "absolute eosinophils",
+      "absolute eosinophil count",
+      "aec"
+    ],
+    "normal_min": 20,
+    "normal_max": 500,
+    "meaning": "Eosinophils respond to allergies and parasitic infections. This is the actual number per microlitre of blood, not the percentage.",
+    "normal_meaning": "Your absolute eosinophil count is normal.",
+    "common_causes": [
+      "Allergies",
+      "Parasitic infection",
+      "Asthma",
+      "Drug reaction"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 20000.0
+  },
+  "monocytes_absolute": {
+    "display_name": "Absolute Monocyte Count",
+    "category": "cbc",
+    "unit": "cells/mcL",
+    "aliases": [
+      "absolute monocytes",
+      "absolute monocyte count",
+      "amc"
+    ],
+    "normal_min": 200,
+    "normal_max": 1000,
+    "meaning": "Monocytes clear dead cells and help fight infection. This is the actual number per microlitre of blood, not the percentage.",
+    "normal_meaning": "Your absolute monocyte count is normal.",
+    "common_causes": [
+      "Chronic infection",
+      "TB",
+      "Autoimmune disease",
+      "Leukemia"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 10000.0
+  },
+  "basophils_absolute": {
+    "display_name": "Absolute Basophil Count",
+    "category": "cbc",
+    "unit": "cells/mcL",
+    "aliases": [
+      "absolute basophils",
+      "absolute basophil count",
+      "absolute basophil"
+    ],
+    "normal_min": 0,
+    "normal_max": 100,
+    "meaning": "Basophils take part in allergic and inflammatory reactions. This is the actual number per microlitre of blood, not the percentage.",
+    "normal_meaning": "Your absolute basophil count is normal.",
+    "common_causes": [
+      "Allergic reaction",
+      "Myeloproliferative disorders",
+      "Hypothyroidism"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 5000.0
+  },
+  "urine_pus_cells": {
+    "display_name": "Urine Pus Cells",
+    "category": "urine",
+    "unit": "/hpf",
+    "aliases": [
+      "pus cells",
+      "pus cell",
+      "urine wbc",
+      "wbc (urine)"
+    ],
+    "normal_min": 0,
+    "normal_max": 5,
+    "meaning": "Pus cells are white blood cells in urine. Higher numbers can point to a urinary tract infection or inflammation.",
+    "normal_meaning": "Your urine pus cells count is normal.",
+    "common_causes": [
+      "Urinary tract infection",
+      "Kidney inflammation",
+      "Contaminated sample"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 1000.0,
+    "allowed_unit_classes": [
+      "/hpf"
+    ],
+    "grade_by_distance": false
+  },
+  "urine_epithelial_cells": {
+    "display_name": "Urine Epithelial Cells",
+    "category": "urine",
+    "unit": "/hpf",
+    "aliases": [
+      "epithelial cells",
+      "epithelial cell",
+      "squamous epithelial cells"
+    ],
+    "normal_min": 0,
+    "normal_max": 5,
+    "meaning": "Epithelial cells line the urinary tract. A few are normal; many can mean the sample was contaminated or there is inflammation.",
+    "normal_meaning": "Your urine epithelial cells count is normal.",
+    "common_causes": [
+      "Sample contamination",
+      "Urinary tract inflammation"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 1000.0,
+    "allowed_unit_classes": [
+      "/hpf"
+    ],
+    "grade_by_distance": false
+  },
+  "urine_rbc": {
+    "display_name": "Urine Red Blood Cells",
+    "category": "urine",
+    "unit": "/hpf",
+    "aliases": [
+      "urine rbc",
+      "rbc (urine)",
+      "red blood cells (urine)"
+    ],
+    "normal_min": 0,
+    "normal_max": 2,
+    "meaning": "Red blood cells in urine can come from anywhere in the urinary tract. Small numbers can follow exercise or menstruation.",
+    "normal_meaning": "Your urine red blood cells count is normal.",
+    "common_causes": [
+      "Urinary tract infection",
+      "Kidney stones",
+      "Strenuous exercise",
+      "Menstrual contamination"
+    ],
+    "hard_limit_min": 0.0,
+    "hard_limit_max": 1000.0,
+    "allowed_unit_classes": [
+      "/hpf"
+    ],
+    "grade_by_distance": false
   }
 }
