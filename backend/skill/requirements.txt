@@ -1,0 +1,9 @@
+# Lumen skill: only what the local, deterministic pipeline needs.
+# System packages: tesseract-ocr and poppler (see SKILL.md).
+pydantic>=2.6.0
+pydantic-settings>=2.2.0
+pytesseract>=0.3.13
+Pillow>=11.0.0
+pdf2image==1.17.0
+pdfplumber>=0.10.3
+numpy

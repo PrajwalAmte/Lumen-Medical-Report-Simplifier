@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Lumen launcher: checks the machine, sets up a private Python environment on
+# first use (inside this skill's folder), then runs the Lumen command line.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VENV="$HERE/.venv"
+
+fail() { printf '{"error":"%s"}\n' "$1"; exit 1; }
+
+if [ ! -x "$VENV/bin/python" ]; then
+  PY=""
+  for cand in python3.13 python3.12 python3.11 python3.10 python3; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+      PY="$cand"; break
+    fi
+  done
+  [ -n "$PY" ] || fail "Lumen needs Python 3.10 or newer. Install it (macOS: brew install python; Ubuntu: sudo apt install python3 python3-venv) and try again."
+  command -v tesseract >/dev/null 2>&1 || fail "Lumen needs Tesseract OCR. Install it (macOS: brew install tesseract; Ubuntu: sudo apt install tesseract-ocr) and try again."
+  command -v pdftoppm >/dev/null 2>&1 || fail "Lumen needs poppler. Install it (macOS: brew install poppler; Ubuntu: sudo apt install poppler-utils) and try again."
+  echo "Setting up Lumen (first run only)..." >&2
+  "$PY" -m venv "$VENV" >&2 || fail "Could not create a Python environment (on Ubuntu: sudo apt install python3-venv)."
+  "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check -r "$HERE/requirements.txt" >&2 \
+    || { rm -rf "$VENV"; fail "Installing Lumen's Python packages failed. Check your internet connection and try again."; }
+fi
+
+export PYTHONPATH="$HERE/lib${PYTHONPATH:+:$PYTHONPATH}"
+exec "$VENV/bin/python" -m lumen_mcp.cli "$@"

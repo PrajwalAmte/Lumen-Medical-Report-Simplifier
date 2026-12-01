@@ -28,13 +28,10 @@ to a separate cloud vision API, which stays off unless LUMEN_MCP_ALLOW_VISION=tr
 from __future__ import annotations
 
 import contextlib
-import difflib
 import json
 import logging
 import os
 import sys
-from datetime import date
-from pathlib import Path
 from typing import Any, Callable, List, Optional
 
 import anyio
@@ -42,23 +39,11 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from app.core import errors
-from app.core.config import settings
-from app.models.extraction import PageContent
-from app.services.catalog import SYNONYMS, TEST_CATALOG
-from app.services.ocr import extract_pages
-from app.services.ontology import catalog_range
-from app.services.parser.aliases import find_test_names
-from app.services.report_date import detect_report_date, is_plausible
-from lumen_mcp import images, trends
-from lumen_mcp.analysis import Analysis, analyse_pages, compact, render
-from lumen_mcp.history import HistoryStore, StoredResult
+from lumen_mcp import images, service
+from lumen_mcp.service import ServiceError
 
 # stdout carries the MCP protocol; every log line must go to stderr.
 logging.basicConfig(stream=sys.stderr, level=os.environ["LOG_LEVEL"])
-
-MAX_TEXT_CHARS = 200_000
-MAX_LABEL_CHARS = 80
 
 mcp = FastMCP(
     name="lumen",
@@ -93,12 +78,7 @@ async def analyze_report_file(path: str, include_explanations: bool = False) -> 
     add meaning, causes and doctor questions for the abnormal values.
     Runs locally; nothing is uploaded or saved.
     """
-    file_path = _validated_file(path)
-    pages = await _in_thread(extract_pages, str(file_path))
-    analysis = await _in_thread(analyse_pages, pages)
-    reply = render(analysis, file_path.name, include_explanations)
-    _hint_unread_pages(reply, analysis)
-    return _reply(reply)
+    return _reply(await _run(service.analyze_file, path, include_explanations))
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -111,8 +91,7 @@ async def analyze_report_text(text: str, include_explanations: bool = False, fro
     the user is asked to verify them.  Returns the same as analyze_report_file.
     Nothing is saved.
     """
-    analysis = await _in_thread(analyse_pages, _text_pages(text, from_image))
-    return _reply(render(analysis, "transcribed from image" if from_image else "pasted text", include_explanations))
+    return _reply(await _run(service.analyze_text, text, include_explanations, from_image))
 
 
 @mcp.tool(annotations=_READ_ONLY)
@@ -126,60 +105,32 @@ async def view_report_images(path: str, pages: Optional[List[int]] = None) -> Ca
     has no test for (blood pressure, weight, prescriptions) you can explain directly.
     At most 4 pages per call; pass `pages` (1-based) for others. The images stay in this conversation.
     """
-    file_path = _validated_file(path)
-    total = await _in_thread(images.page_count, file_path)
-    chosen = await _in_thread(images.choose_pages, total, pages)
-    content: list[Any] = [TextContent(type="text", text=_IMAGE_INSTRUCTIONS.format(
+    file_path = await _run(service.validated_file, path)
+    total = await _run(images.page_count, file_path)
+    chosen = await _run(images.choose_pages, total, pages)
+    content: list[Any] = [TextContent(type="text", text=images.INSTRUCTIONS.format(
         name=file_path.name, shown=", ".join(map(str, chosen)), total=total,
-        more=f" Call again with pages=[...] to see the rest." if len(chosen) < total else ""))]
+        more=" Call again with pages=[...] to see the rest." if len(chosen) < total else ""))]
     for number in chosen:
-        data = await _in_thread(images.render_page, file_path, number)
+        data = await _run(images.render_page, file_path, number)
         content.append(TextContent(type="text", text=f"Page {number}:"))
         content.append(ImageContent(type="image", data=images.to_base64(data), mimeType="image/jpeg"))
     return CallToolResult(content=content)
 
 
 @mcp.tool(annotations=_READ_ONLY)
-def lookup_test(name: str) -> CallToolResult:
+async def lookup_test(name: str) -> CallToolResult:
     """Reference information for one lab test: what it measures, its unit,
     typical ranges (overall, male, female) and common causes of abnormal values.
     Accepts common names and abbreviations ("HbA1c", "TLC", "SGPT", "Haemoglobin")."""
-    test_id = _require_test(name)
-    meta = TEST_CATALOG[test_id]
-    ranges = {
-        label: _range_text(*catalog_range(test_id, sex), meta.get("unit", ""))
-        for label, sex in (("typical", None), ("male", "male"), ("female", "female"))
-    }
-    return _reply(compact({
-        "test_id": test_id,
-        "name": meta.get("display_name", test_id),
-        "category": meta.get("category"),
-        "unit": meta.get("unit"),
-        "typical_ranges": ranges if meta.get("ranges") else {"typical": ranges["typical"]},
-        "what_it_measures": meta.get("meaning"),
-        "when_normal": meta.get("normal_meaning"),
-        "common_causes_of_abnormal_values": meta.get("common_causes"),
-        "also_known_as": meta.get("aliases"),
-        "note": "Typical adult ranges; a lab's printed range takes precedence for that lab's results.",
-    }))
+    return _reply(await _run(service.lookup, name))
 
 
 @mcp.tool(annotations=_READ_ONLY)
-def list_supported_tests(category: Optional[str] = None) -> CallToolResult:
+async def list_supported_tests(category: Optional[str] = None) -> CallToolResult:
     """The lab tests Lumen recognises, grouped by category (e.g. cbc, lipid,
     thyroid, diabetes, kft, lft).  Pass a category to list just that group."""
-    groups: dict[str, list[str]] = {}
-    for test_id, meta in TEST_CATALOG.items():
-        groups.setdefault(meta.get("category") or "other", []).append(meta.get("display_name", test_id))
-    if category:
-        key = category.strip().lower()
-        if key not in groups:
-            raise ToolError(f"Unknown category {category!r}. Categories: {', '.join(sorted(groups))}.")
-        groups = {key: groups[key]}
-    return _reply({
-        "categories": {k: sorted(v) for k, v in sorted(groups.items())},
-        "total": sum(len(v) for v in groups.values()),
-    })
+    return _reply(await _run(service.list_tests, category))
 
 
 # ---------------------------------------------------------------------------
@@ -202,79 +153,35 @@ async def save_report_to_history(
     ("annual checkup").  Saving the same report again changes nothing.  Values that failed validation
     are not saved.  Set from_image=true with `text` you transcribed from page images.
     """
-    explicit = _parse_report_date(report_date)
-    pages = await _pages_from(path, text, from_image)
-    analysis = await _in_thread(analyse_pages, pages)
-    return _reply(await _in_thread(_save, analysis, explicit, label))
+    return _reply(await _run(service.save_report, path, text, report_date, label, from_image))
 
 
 @mcp.tool(annotations=_READ_ONLY)
-def list_saved_reports() -> CallToolResult:
+async def list_saved_reports() -> CallToolResult:
     """The reports saved in history (newest first), and where they are stored."""
-    store = HistoryStore()
-    reports = store.reports()
-    if not reports:
-        return _reply({"total": 0, "message": "Nothing is saved yet. Use save_report_to_history after the user agrees."})
-    return _reply({
-        "total": len(reports),
-        "reports": [
-            compact({"id": r.id, "date": r.report_date.isoformat(), "label": r.label, "tests": r.tests, "read_from": r.read_from})
-            for r in reports
-        ],
-        "stored_at": str(store.path),
-    })
+    return _reply(await _run(service.list_reports))
 
 
 @mcp.tool(annotations=_READ_ONLY)
-def get_test_history(test: str) -> CallToolResult:
+async def get_test_history(test: str) -> CallToolResult:
     """One test across all saved reports: every value with its date, range and status, plus the trend
     (rising, falling or stable, change, lowest/highest, how often it was outside range).
     Accepts common names and abbreviations ("HbA1c", "TLC", "Haemoglobin")."""
-    test_id = _require_test(test)
-    name = _display_name(test_id)
-    points = HistoryStore().series(test_id)
-    if not points:
-        return _reply({"test": name, "reports": 0, "message": f"No saved results for {name} yet."})
-    return _reply(compact({
-        "test": name,
-        "unit": points[-1].unit or TEST_CATALOG[test_id].get("unit"),
-        **trends.trend_summary(points),
-        "results": trends.describe_points(points),
-        "notes": trends.caveats(points),
-    }))
+    return _reply(await _run(service.test_history, test))
 
 
 @mcp.tool(annotations=_READ_ONLY)
-def history_overview() -> CallToolResult:
+async def history_overview() -> CallToolResult:
     """What changed between the latest saved report and the one before it, across all tests:
     biggest changes, tests newly outside range, back in range, or outside range in every report."""
-    store = HistoryStore()
-    reports = store.reports()
-    if len(reports) < 2:
-        return _reply({"reports": len(reports), "message": "Save at least two reports to compare them."})
-    ordered = sorted(reports, key=lambda r: (r.report_date, r.id))
-    return _reply({
-        "reports": len(reports),
-        "from": ordered[0].report_date.isoformat(),
-        "to": ordered[-1].report_date.isoformat(),
-        **trends.compare_latest(store.all_series(), _display_name),
-    })
+    return _reply(await _run(service.overview))
 
 
 @mcp.tool(annotations=_DELETES_LOCALLY)
-def delete_saved_report(report_id: Optional[int] = None, delete_all: bool = False) -> CallToolResult:
+async def delete_saved_report(report_id: Optional[int] = None, delete_all: bool = False) -> CallToolResult:
     """Remove one saved report (by id from list_saved_reports), or everything with delete_all=true.
     This cannot be undone."""
-    if delete_all == (report_id is not None):
-        raise ToolError("Give either report_id or delete_all=true, not both and not neither.")
-    store = HistoryStore()
-    if delete_all:
-        deleted = store.delete_all()
-    elif store.delete(report_id):
-        deleted = 1
-    else:
-        raise ToolError(f"No saved report with id {report_id}.")
-    return _reply({"deleted": deleted, "remaining": len(store.reports())})
+    return _reply(await _run(service.delete_report, report_id, delete_all))
 
 
 @mcp.prompt()
@@ -302,169 +209,16 @@ def _reply(data: dict[str, Any]) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], structuredContent=data)
 
 
-async def _in_thread(fn: Callable[..., Any], *args: Any) -> Any:
-    """Run blocking OCR/parsing off the event loop; turn patient-facing errors into tool errors."""
+async def _run(fn: Callable[..., Any], *args: Any) -> Any:
+    """Run blocking OCR/parsing off the event loop; turn user-facing errors into tool errors."""
     def run() -> Any:
         # OCR libraries may print; stdout belongs to the MCP protocol.
         with contextlib.redirect_stdout(sys.stderr):
-            return fn(*args)
+            return service.guarded(fn, *args)
     try:
         return await anyio.to_thread.run_sync(run)
-    except errors.UserFacingError as exc:
+    except ServiceError as exc:
         raise ToolError(str(exc)) from exc
-
-
-def _validated_file(path: str) -> Path:
-    file_path = Path(path).expanduser().resolve()
-    if not file_path.is_file():
-        raise ToolError(f"No file found at {file_path}.")
-    if file_path.suffix.lower() not in settings.ALLOWED_EXTENSIONS:
-        raise ToolError(f"Unsupported file type {file_path.suffix!r}. Use one of: {', '.join(settings.ALLOWED_EXTENSIONS)}.")
-    size_mb = file_path.stat().st_size / (1024 * 1024)
-    if size_mb > settings.MAX_FILE_SIZE_MB:
-        raise ToolError(f"The file is {size_mb:.1f} MB; the limit is {settings.MAX_FILE_SIZE_MB} MB.")
-    return file_path
-
-
-_IMAGE_INSTRUCTIONS = (
-    "{name}: showing page(s) {shown} of {total}.{more} Transcribe every lab result and medicine you can read, one per "
-    "line exactly as written (name, value, unit, printed range), then call analyze_report_text with from_image=true. "
-    "If a digit or word is unclear, leave that line out and say so; a wrong number is worse than a missing one. "
-    "Handwriting is easily misread, so tell the user to confirm anything handwritten."
-)
-
-
-def _hint_unread_pages(reply: dict[str, Any], analysis: Analysis) -> None:
-    """Point the host at the images when OCR got nothing from a page that is a picture."""
-    contributing = {v.source_page for v in analysis.extraction.values}
-    unread = [
-        p.page_num for p in analysis.pages
-        if p.extraction_tier != "digital_text" and p.page_num not in contributing and not p.detected_sections
-    ]
-    if unread and not analysis.narrative:
-        reply["unread_pages"] = unread
-        reply["next_step"] = (
-            "OCR found no lab values on these image pages (handwriting, a photo or a faint scan). "
-            "Call view_report_images to read them yourself, then analyze_report_text with from_image=true."
-        )
-
-
-def _text_pages(text: str, from_image: bool = False) -> List[PageContent]:
-    if not text or not text.strip():
-        raise ToolError("No report text was provided.")
-    if len(text) > MAX_TEXT_CHARS:
-        raise ToolError(f"The text is too long ({len(text):,} characters; limit {MAX_TEXT_CHARS:,}).")
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    return [PageContent(page_num=1, lines=lines, raw_text=text, extraction_tier="vlm" if from_image else "digital_text")]
-
-
-async def _pages_from(path: Optional[str], text: Optional[str], from_image: bool = False) -> List[PageContent]:
-    if bool(path) == bool(text and text.strip()):
-        raise ToolError("Give exactly one of `path` or `text`.")
-    if path:
-        return await _in_thread(extract_pages, str(_validated_file(path)))
-    return _text_pages(text or "", from_image)
-
-
-def _parse_report_date(value: Optional[str]) -> Optional[date]:
-    if not value:
-        return None
-    try:
-        day = date.fromisoformat(value.strip())
-    except ValueError:
-        raise ToolError("report_date must look like 2026-07-18 (YYYY-MM-DD).") from None
-    if not is_plausible(day):
-        raise ToolError("report_date must be between 1990 and today.")
-    return day
-
-
-def _save(analysis: Analysis, explicit_date: Optional[date], label: Optional[str]) -> dict[str, Any]:
-    tests = analysis.payload["tests"]
-    if not tests:
-        raise ToolError("This report has no lab values to save.")
-
-    if explicit_date:
-        day, date_source = explicit_date, "provided by you"
-    else:
-        found = detect_report_date(analysis.pages)
-        if not found:
-            raise ToolError(
-                "The report date isn't printed on this report. Ask the user for it, then call again "
-                "with report_date='YYYY-MM-DD'."
-            )
-        day, date_source = found.value, f"read from the report ({found.source})"
-
-    keep = [t for t in tests if t["validator_status"] == "passed"]
-    skipped = [_display_name(t["id"]) for t in tests if t["validator_status"] != "passed"]
-    if not keep:
-        raise ToolError("None of the values were reliable enough to save; compare them with the original report.")
-
-    store = HistoryStore()
-    outcome = store.save(
-        [
-            StoredResult(
-                test_id=t["id"], value=t["value"], unit=t["unit"], qualifier=t["value_qualifier"],
-                ref_min=t["normal_min"], ref_max=t["normal_max"], ref_source=t["ref_source"], direction=t["direction"],
-            )
-            for t in keep
-        ],
-        day,
-        analysis.extraction.extraction_tier,
-        (label or "").strip()[:MAX_LABEL_CHARS] or None,
-    )
-    return compact({
-        "status": "saved" if outcome.created else "already_saved",
-        "report_id": outcome.report.id,
-        "report_date": day.isoformat(),
-        "date_source": date_source,
-        "tests_saved": outcome.report.tests,
-        "not_saved_needs_checking": skipped,
-        "total_reports_saved": len(store.reports()),
-        "stored_at": str(store.path),
-        "privacy": "Stored on this computer only: test values and dates, no name, file path or report text. "
-                   "Remove with delete_saved_report.",
-    })
-
-
-def _display_name(test_id: str) -> str:
-    return TEST_CATALOG.get(test_id, {}).get("display_name", test_id)
-
-
-def _resolve_test(name: str) -> Optional[str]:
-    key = " ".join(name.lower().split())
-    if key in TEST_CATALOG:
-        return key
-    for test_id, meta in TEST_CATALOG.items():
-        names = [meta.get("display_name", ""), *meta.get("aliases", [])]
-        if key in (n.lower() for n in names):
-            return test_id
-    if SYNONYMS.get(key) in TEST_CATALOG:
-        return SYNONYMS[key]
-    matches = find_test_names(name)  # same matcher the parser uses (handles spacing, OCR digits)
-    return matches[0].test_id if len(matches) == 1 else None
-
-
-def _require_test(name: str) -> str:
-    test_id = _resolve_test(name)
-    if test_id is None:
-        suggestions = difflib.get_close_matches(
-            name.lower(), [m.get("display_name", k).lower() for k, m in TEST_CATALOG.items()], n=5, cutoff=0.5
-        )
-        hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
-        raise ToolError(f"Lumen doesn't recognise the test {name!r}.{hint}")
-    return test_id
-
-
-def _range_text(lo: Optional[float], hi: Optional[float], unit: str) -> Optional[str]:
-    def fmt(x: float) -> str:
-        return str(int(x)) if float(x).is_integer() else str(x)
-    if lo is not None and hi is not None:
-        return f"{fmt(lo)} – {fmt(hi)} {unit}".strip()
-    if hi is not None:
-        return f"< {fmt(hi)} {unit}".strip()
-    if lo is not None:
-        return f"> {fmt(lo)} {unit}".strip()
-    return None
 
 
 def main() -> None:

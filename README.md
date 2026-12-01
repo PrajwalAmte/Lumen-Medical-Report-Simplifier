@@ -277,6 +277,16 @@ There is also an `explain_report` prompt.
 
 **Privacy:** the server runs entirely on your machine. It makes no LLM call, needs no API keys, and keeps the cloud vision tier off unless you set `LUMEN_MCP_ALLOW_VISION=true`. Your agent's model provider still sees the results the agent reads.
 
+### As an Agensi / agent skill
+
+The same pipeline ships as a skill: `SKILL.md` plus a launcher that sets up its own Python environment, with no `mcp` package needed. Build it with:
+
+```bash
+cd backend && python tools/build_skill.py   # writes dist/lumen-report-reader.zip
+```
+
+The MCP server and the skill are thin adapters over `lumen_mcp/service.py`, so they behave identically. Requirements on the user's machine: Python 3.10+, Tesseract and poppler (listed in `SKILL.md`).
+
 **History is off until you ask for it.** Analysing a report never saves anything; only `save_report_to_history` does, and the server tells the agent to ask you first. A saved report is test values, units, ranges, status, its date, how it was read, and an optional label you chose. It is never your name, IDs, file path or report text. It lives in `~/.lumen/history.db` (change with `LUMEN_HOME`), in a folder only you can open, and never leaves your computer.
 
 ### Setup

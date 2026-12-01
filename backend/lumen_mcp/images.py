@@ -69,3 +69,11 @@ def render_page(path: Path, page: int) -> bytes:
 
 def to_base64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
+
+
+INSTRUCTIONS = (
+    "{name}: showing page(s) {shown} of {total}.{more} Transcribe every lab result and medicine you can read, one per "
+    "line exactly as written (name, value, unit, printed range), then call analyze_report_text with from_image=true. "
+    "If a digit or word is unclear, leave that line out and say so; a wrong number is worse than a missing one. "
+    "Handwriting is easily misread, so tell the user to confirm anything handwritten."
+)

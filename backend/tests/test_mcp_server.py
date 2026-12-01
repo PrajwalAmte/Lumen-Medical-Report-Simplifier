@@ -11,7 +11,7 @@ pytest.importorskip("mcp")
 
 from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 
-from lumen_mcp import server  # noqa: E402
+from lumen_mcp import server, service  # noqa: E402
 
 REPORT = """CITY DIAGNOSTICS   Age/Sex : 45 Y / F
 Haemoglobin              10.8  L    g/dL          12.0 - 15.5
@@ -67,7 +67,7 @@ async def test_text_without_results_explains_what_to_do():
 
 @pytest.mark.parametrize("text, message", [
     ("   ", "No report text"),
-    ("x" * (server.MAX_TEXT_CHARS + 1), "too long"),
+    ("x" * (service.MAX_TEXT_CHARS + 1), "too long"),
 ])
 async def test_text_input_is_checked(text, message):
     with pytest.raises(ToolError, match=message):
@@ -91,7 +91,7 @@ async def test_unsupported_extension(tmp_path):
 async def test_file_too_large(tmp_path, monkeypatch):
     pdf = tmp_path / "big.pdf"
     pdf.write_bytes(b"%PDF-1.4" + b"0" * 2048)
-    monkeypatch.setattr(server.settings, "MAX_FILE_SIZE_MB", 0.001)
+    monkeypatch.setattr(service.settings, "MAX_FILE_SIZE_MB", 0.001)
     with pytest.raises(ToolError, match="limit"):
         await call("analyze_report_file", path=str(pdf))
 
@@ -151,7 +151,7 @@ async def test_lookup_unknown_test_suggests_names():
 
 async def test_list_supported_tests():
     everything = await call("list_supported_tests")
-    assert everything["total"] == len(server.TEST_CATALOG)
+    assert everything["total"] == len(service.TEST_CATALOG)
     cbc = await call("list_supported_tests", category="CBC")
     assert "Hemoglobin" in cbc["categories"]["cbc"]
     with pytest.raises(ToolError, match="Unknown category"):
@@ -161,7 +161,7 @@ async def test_list_supported_tests():
 # ---- privacy and protocol hygiene ----
 
 def test_cloud_vision_off_by_default():
-    assert server.settings.VISION_ENABLED is False
+    assert service.settings.VISION_ENABLED is False
 
 
 WRITE_TOOLS = {"save_report_to_history", "delete_saved_report"}
@@ -179,7 +179,7 @@ async def test_only_history_tools_write_and_none_reach_the_network():
 async def test_library_prints_never_reach_stdout(monkeypatch):
     fake_stdout = io.StringIO()
     monkeypatch.setattr(sys, "stdout", fake_stdout)
-    await server._in_thread(lambda: print("noisy OCR library"))
+    await server._run(lambda: print("noisy OCR library"))
     assert fake_stdout.getvalue() == ""
 
 
